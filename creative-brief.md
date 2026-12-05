@@ -113,7 +113,7 @@ f:\SteelYard-3D\
         "name": "一号智能钢板堆场",
         "category": "steel_yard",
         "height": 18.5,
-        "Interactive": true
+        "interactive": true
       },
       "geometry": {
         "type": "Polygon",

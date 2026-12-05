@@ -22,9 +22,11 @@
 - 数据库钢板尺寸字段（`lengthMm`、`widthMm`、`thicknessMm`）单位为毫米 `mm`，三维渲染层统一按 `0.001` 换算为米 `m`。
 
 ## 4. 常用构建与验证命令
-- **后端编译**：`dotnet build backend/SteelYard3D.sln`
-- **后端单测**：`dotnet test backend/SteelYard3D.sln`
-- **后端启动**：`dotnet run --project backend/SteelYard3D.Api --urls http://localhost:5180`
+> 本机 `.NET 8 SDK` 安装在 `C:\Users\16098\.dotnet\dotnet.exe`（Git Bash 下为 `/c/Users/16098/.dotnet/dotnet.exe`），请显式调用该路径以避免命中系统目录旧版运行时。
+
+- **后端编译**：`"C:\Users\16098\.dotnet\dotnet.exe" build backend/SteelYard3D.sln --no-restore`
+- **后端单测**：`"C:\Users\16098\.dotnet\dotnet.exe" test backend/SteelYard3D.sln --no-restore`
+- **后端启动**：`"C:\Users\16098\.dotnet\dotnet.exe" run --project backend/SteelYard3D.Api --no-restore --urls http://localhost:5180`
 - **前端类型检查与构建**：`npm --prefix frontend run build`
 - **前端单测**：`npm --prefix frontend run test -- --run`
 - **前端开发启动**：`npm --prefix frontend run dev`

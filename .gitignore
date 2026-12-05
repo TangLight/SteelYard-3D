@@ -19,6 +19,7 @@ node_modules/
 dist/
 dist-ssr/
 .vite/
+.worktrees/
 *.local
 npm-debug.log*
 yarn-debug.log*
