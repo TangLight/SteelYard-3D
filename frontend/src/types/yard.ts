@@ -231,6 +231,9 @@ export interface MeasureResult {
 
 export type ViewPreset = 'overview' | 'yard_interior' | 'bay_01' | 'bay_02' | 'crane_cab';
 
+/** 镜头交互模式：orbit = 左键旋转/右键平移；pan = 左键平移/右键旋转 */
+export type NavigationMode = 'orbit' | 'pan';
+
 export interface YardSceneCallbacks {
   onPlateSelected?: (plate: PlateRenderItemDto | null) => void;
   onPlateHovered?: (plate: PlateRenderItemDto | null, screenPos?: { x: number; y: number }) => void;
@@ -250,6 +253,12 @@ export interface IYardSceneController {
   setThicknessScale(scale: 1 | 3): void;
   setMeasureMode(enabled: boolean): void;
   setPilePickMode?(enabled: boolean): void;
+  /** 切换镜头交互模式（orbit / pan） */
+  setNavigationMode?(mode: NavigationMode): void;
+  /** 一键适配全景：飞向完整框住当前真实堆场的最佳视角 */
+  fitAll?(): void;
+  /** 平滑飞向指定跨区（BAY），按跨间长宽与龙门吊轨高自适应斜视距离 */
+  focusBayById?(bayId: string): void;
   clearMeasurements(): void;
   dispose(): void;
 }

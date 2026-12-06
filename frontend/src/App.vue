@@ -22,6 +22,7 @@ import type {
   IYardSceneController,
   MeasureResult,
   MovePlateRequestDto,
+  NavigationMode,
   PileDto,
   PlateDetailDto,
   PlateFilterCriteria,
@@ -73,6 +74,8 @@ const plates = ref<PlateRenderItemDto[]>([]);
 const filters = reactive<PlateFilterCriteria>({ shipNo: '', grade: '', status: '', keyword: '' });
 const highlightCount = ref(0);
 const activePreset = ref<ViewPreset>('overview');
+const activeBayId = ref<string | null>(null);
+const navigationMode = ref<NavigationMode>('orbit');
 const thicknessScale = ref<1 | 3>(1);
 const measureEnabled = ref(false);
 const measureResult = ref<MeasureResult | null>(null);
@@ -422,6 +425,51 @@ function setPreset(preset: ViewPreset): void {
   }
 }
 
+/** 切换镜头交互模式：旋转（左键旋转）/ 平移（左键直接拖着堆场走） */
+function setNavigationMode(mode: NavigationMode): void {
+  navigationMode.value = mode;
+  try {
+    scene?.setNavigationMode?.(mode);
+  } catch (error) {
+    sceneError.value = `镜头模式切换失败：${toErrorMessage(error)}`;
+  }
+}
+
+const orbitModeClass = computed(() => (
+  navigationMode.value === 'orbit' ? 'nav-mode-button is-active' : 'nav-mode-button'
+));
+const panModeClass = computed(() => (
+  navigationMode.value === 'pan' ? 'nav-mode-button is-active' : 'nav-mode-button'
+));
+
+function selectOrbitMode(): void {
+  setNavigationMode('orbit');
+}
+
+function selectPanMode(): void {
+  setNavigationMode('pan');
+}
+
+/** 一键适配全景：飞向完整框住当前真实堆场的最佳视角 */
+function fitAllView(): void {
+  activePreset.value = 'overview';
+  try {
+    scene?.fitAll?.();
+  } catch (error) {
+    sceneError.value = `全景适配失败：${toErrorMessage(error)}`;
+  }
+}
+
+/** 点击 BAY 芯片：高亮该项并平滑飞向对应跨区 */
+function focusBay(bayId: string): void {
+  activeBayId.value = bayId;
+  try {
+    scene?.focusBayById?.(bayId);
+  } catch (error) {
+    sceneError.value = `跨区定位失败：${toErrorMessage(error)}`;
+  }
+}
+
 function setDatasetSize(size: DatasetSize): void {
   if (size === datasetSize.value) return;
   datasetSize.value = size;
@@ -694,8 +742,10 @@ onBeforeUnmount(() => {
         :highlight-count='highlightCount'
         :highlighted-plates='highlightedPlates'
         :selected-plate-id='selectedPlate?.plateId ?? null'
+        :active-bay-id='activeBayId'
         :loading='loadingDataset'
         @preset='setPreset'
+        @bay-focus='focusBay'
         @dataset-size='setDatasetSize'
         @thickness-scale='setThicknessScale'
         @measure-toggle='toggleMeasure'
@@ -728,6 +778,19 @@ onBeforeUnmount(() => {
         :y='tooltipPosition.y'
         :visible='tooltipPosition.visible'
       />
+
+      <div class='nav-toolbar' role='toolbar' aria-label='三维视口导航'>
+        <div class='nav-mode-switch'>
+          <button type='button' :class='orbitModeClass' @click='selectOrbitMode'>
+            旋转
+          </button>
+          <button type='button' :class='panModeClass' @click='selectPanMode'>
+            平移
+          </button>
+        </div>
+        <button type='button' class='nav-fit-button' @click='fitAllView'>全景适配</button>
+        <span class='nav-hint'>左键旋转/平移 · 右键平移 · 滚轮缩放 · WASD 漫游</span>
+      </div>
     </div>
 
     <div v-if='toast.visible' :class='`hud-toast is-${toast.kind}`' role='status'>
@@ -741,3 +804,82 @@ onBeforeUnmount(() => {
     <div v-if='sceneError' class='hud-scene-error'>{{ sceneError }}</div>
   </div>
 </template>
+
+<style scoped>
+.nav-toolbar {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  z-index: 15;
+  display: flex;
+  max-width: calc(100vw - 780px);
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  transform: translateX(-50%);
+  border: 1px solid var(--yard-line);
+  border-radius: 4px;
+  background: rgba(7, 17, 32, 0.72);
+  box-shadow: 0 0 18px rgba(14, 165, 233, 0.16);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  color: var(--yard-muted);
+  font-size: 11px;
+  pointer-events: auto;
+  white-space: nowrap;
+}
+
+.nav-mode-switch {
+  display: flex;
+  gap: 4px;
+}
+
+.nav-mode-button,
+.nav-fit-button {
+  padding: 4px 10px;
+  border: 1px solid rgba(14, 165, 233, 0.35);
+  border-radius: 3px;
+  background: rgba(6, 13, 26, 0.6);
+  color: var(--yard-text);
+  cursor: pointer;
+  font-size: 11px;
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    color 160ms ease;
+}
+
+.nav-mode-button:hover,
+.nav-fit-button:hover {
+  border-color: var(--yard-cyan-bright);
+  color: #e0f2fe;
+}
+
+.nav-mode-button.is-active {
+  border-color: var(--yard-cyan-bright);
+  background: var(--yard-cyan-soft);
+  color: #e0f2fe;
+}
+
+.nav-fit-button {
+  border-color: rgba(56, 189, 248, 0.55);
+  color: var(--yard-cyan-bright);
+}
+
+.nav-hint {
+  overflow: hidden;
+  color: var(--yard-muted);
+  letter-spacing: 0.04em;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 1180px) {
+  .nav-toolbar {
+    max-width: calc(100vw - 720px);
+  }
+
+  .nav-hint {
+    display: none;
+  }
+}
+</style>

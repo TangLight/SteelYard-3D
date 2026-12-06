@@ -645,7 +645,95 @@ button {
 
 .view-preset-list {
   display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 5px;
+}
+
+.bay-nav {
+  margin-top: 10px;
+}
+
+.bay-nav-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 0 6px;
+  color: var(--yard-muted);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+
+.bay-nav-head em {
+  padding: 1px 6px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  border-radius: 2px;
+  background: rgba(14, 165, 233, 0.12);
+  color: var(--yard-cyan-bright);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-style: normal;
+}
+
+.bay-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(44px, 1fr));
+  gap: 4px;
+  max-height: 116px;
+  padding-right: 3px;
+  overflow-y: auto;
+  scrollbar-color: rgba(56, 189, 248, 0.55) rgba(6, 13, 26, 0.6);
+  scrollbar-width: thin;
+}
+
+.bay-chip-grid::-webkit-scrollbar {
+  width: 4px;
+}
+
+.bay-chip-grid::-webkit-scrollbar-track {
+  background: rgba(6, 13, 26, 0.6);
+}
+
+.bay-chip-grid::-webkit-scrollbar-thumb {
+  border-radius: 2px;
+  background: rgba(56, 189, 248, 0.55);
+}
+
+.bay-chip {
+  min-height: 22px;
+  padding: 2px 4px;
+  overflow: hidden;
+  border: 1px solid rgba(14, 165, 233, 0.26);
+  background: rgba(6, 13, 26, 0.5);
+  color: #cbd5e1;
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    box-shadow 160ms ease,
+    color 160ms ease;
+}
+
+.bay-chip:hover {
+  border-color: var(--yard-cyan-bright);
+  background: rgba(14, 165, 233, 0.14);
+  color: #e0f2fe;
+}
+
+.bay-chip.is-active {
+  border-color: var(--yard-cyan-bright);
+  background: linear-gradient(90deg, rgba(14, 165, 233, 0.34), rgba(14, 165, 233, 0.1));
+  box-shadow: 0 0 10px rgba(14, 165, 233, 0.28);
+  color: #f0f9ff;
+}
+
+.bay-nav-empty {
+  color: var(--yard-muted);
+  font-size: 10px;
 }
 
 .view-preset-button,

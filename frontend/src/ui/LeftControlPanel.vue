@@ -36,11 +36,13 @@ const props = defineProps<{
   highlightCount: number;
   highlightedPlates: PlateRenderItemDto[];
   selectedPlateId: string | null;
+  activeBayId: string | null;
   loading: boolean;
 }>();
 
 const emit = defineEmits<{
   preset: [preset: ViewPreset];
+  'bay-focus': [bayId: string];
   'dataset-size': [size: DatasetSize];
   'thickness-scale': [scale: 1 | 3];
   'measure-toggle': [];
@@ -60,9 +62,18 @@ function updateKeyword(event: Event): void {
 }
 
 function presetLabel(preset: ViewPreset): string {
-  if (preset === 'bay_01') return props.bays[0]?.name ?? '第一跨视角';
-  if (preset === 'bay_02') return props.bays[1]?.name ?? props.bays[0]?.name ?? '第二跨视角';
   return VIEW_PRESETS.find((item) => item.value === preset)?.label ?? preset;
+}
+
+/** BAY 芯片文字：统一去掉末尾的跨字，取不到名称时回退到跨区编号 */
+function bayLabel(bay: BayDto): string {
+  const raw = (bay.name || bay.bayId || '').trim();
+  const stripped = raw.replace(/跨$/, '').trim();
+  return stripped || bay.bayId;
+}
+
+function bayChipClass(bayId: string): string {
+  return props.activeBayId === bayId ? 'bay-chip is-active' : 'bay-chip';
 }
 
 function presetClass(preset: ViewPreset): string {
@@ -158,6 +169,26 @@ function shipProgress(weightTons: number): string {
           <span>0{{ index + 1 }}</span>
           <b>{{ presetLabel(preset.value) }}</b>
         </button>
+      </div>
+
+      <div class='bay-nav'>
+        <div class='bay-nav-head'>
+          <span>BAY 快速导航</span>
+          <em>{{ bays.length }} 个 BAY</em>
+        </div>
+        <div v-if='bays.length' class='bay-chip-grid'>
+          <button
+            v-for='bay in bays'
+            :key='bay.bayId'
+            type='button'
+            :class='bayChipClass(bay.bayId)'
+            :title='bay.name || bay.bayId'
+            @click='emit(`bay-focus`, bay.bayId)'
+          >
+            {{ bayLabel(bay) }}
+          </button>
+        </div>
+        <div v-else class='bay-nav-empty'>暂无跨区数据</div>
       </div>
     </section>
 

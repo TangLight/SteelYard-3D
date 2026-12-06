@@ -20,11 +20,8 @@ export const SHIP_OPTIONS = ['H8001', 'H8002', 'H8003', 'H8004'] as const;
 export const GRADE_OPTIONS = ['CCS-A', 'CCS-B', 'CCS-AH36', 'CCS-DH36', 'CCS-EH36'] as const;
 
 export const VIEW_PRESETS: { value: ViewPreset; label: string }[] = [
-  { value: 'overview', label: '全厂 GIS 鸟瞰' },
-  { value: 'yard_interior', label: '堆场 BIM 全景' },
-  { value: 'bay_01', label: 'A跨中厚板区' },
-  { value: 'bay_02', label: 'B跨预处理缓冲跨' },
-  { value: 'crane_cab', label: '龙门吊司机室视角' },
+  { value: 'overview', label: '全厂鸟瞰' },
+  { value: 'yard_interior', label: '堆场全景' },
 ];
 
 export function formatInteger(value: number | null | undefined): string {

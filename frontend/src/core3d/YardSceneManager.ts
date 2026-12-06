@@ -24,12 +24,14 @@ import type {
   EnginePerfStats,
   GisFeatureCollection,
   IYardSceneController,
+  NavigationMode,
   PlateFilterCriteria,
   PlateRenderItemDto,
   ViewPreset,
   YardSceneCallbacks,
 } from '../types/yard';
 import { BimYardStructure } from './BimYardStructure';
+import type { PlanarBounds } from './CoordTransform';
 import { GisShipyardLayer } from './GisShipyardLayer';
 import { MeasureTool3D } from './MeasureTool3D';
 import { PlateInstancedLayer } from './PlateInstancedLayer';
@@ -50,6 +52,63 @@ interface CameraPose {
 /** 三次缓入缓出：t ∈ [0,1] → [0,1] */
 function easeInOutCubic(t: number): number {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+/** 键盘漫游：键码 → 水平移动方向（右, 前），WASD 与方向键等价 */
+const MOVE_KEYS: Readonly<Record<string, readonly [number, number]>> = {
+  KeyW: [0, 1],
+  ArrowUp: [0, 1],
+  KeyS: [0, -1],
+  ArrowDown: [0, -1],
+  KeyA: [-1, 0],
+  ArrowLeft: [-1, 0],
+  KeyD: [1, 0],
+  ArrowRight: [1, 0],
+};
+
+/** 焦点落在可编辑控件里时不拦截按键，避免影响筛选输入 */
+function isEditableElement(target: EventTarget | null): boolean {
+  if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+/** 真实跨间联合包围盒：按 originX/originZ + lengthX/widthZ 求并集 */
+function computeBaysBounds(bays: BayDto[]): PlanarBounds | null {
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+
+  for (const bay of bays) {
+    if (
+      !Number.isFinite(bay.originX) ||
+      !Number.isFinite(bay.originZ) ||
+      !Number.isFinite(bay.lengthX) ||
+      !Number.isFinite(bay.widthZ)
+    ) {
+      continue;
+    }
+    minX = Math.min(minX, bay.originX);
+    maxX = Math.max(maxX, bay.originX + bay.lengthX);
+    minZ = Math.min(minZ, bay.originZ);
+    maxZ = Math.max(maxZ, bay.originZ + bay.widthZ);
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(minZ)) return null;
+  return { minX, maxX, minZ, maxZ };
+}
+
+/** 两个平面包围盒取并集（任一为空时返回另一个） */
+function unionBounds(a: PlanarBounds | null, b: PlanarBounds | null): PlanarBounds | null {
+  if (!a) return b;
+  if (!b) return a;
+  return {
+    minX: Math.min(a.minX, b.minX),
+    maxX: Math.max(a.maxX, b.maxX),
+    minZ: Math.min(a.minZ, b.minZ),
+    maxZ: Math.max(a.maxZ, b.maxZ),
+  };
 }
 
 export class YardSceneManager implements IYardSceneController {
@@ -74,6 +133,25 @@ export class YardSceneManager implements IYardSceneController {
   private readonly measureTool: MeasureTool3D;
 
   private readonly picker: RaycastPicker;
+
+  /** 主平行光：自适应真实堆场时需要重设目标点与阴影视锥 */
+  private mainLight!: THREE.DirectionalLight;
+
+  /** 真实跨间的联合包围盒（loadBays 时更新） */
+  private baysBounds: PlanarBounds | null = null;
+
+  /** 首次载入真实跨间后只自动取景一次 */
+  private hasAutoFitted = false;
+
+  /** 当前镜头交互模式 */
+  private navigationMode: NavigationMode = 'orbit';
+
+  /** 正在按住的漫游键 */
+  private readonly pressedKeys = new Set<string>();
+
+  private shiftDown = false;
+
+  private lastFrameMs = 0;
 
   private readonly resizeObserver: ResizeObserver;
 
@@ -127,10 +205,18 @@ export class YardSceneManager implements IYardSceneController {
     this.controls.dampingFactor = 0.08;
     this.controls.minDistance = 2;
     this.controls.maxDistance = 1200;
+    this.controls.enablePan = true;
+    // 平移沿水平地面进行：超大堆场里贴着地面拖着走比沿屏幕平面平移更符合厂区直觉
+    this.controls.screenSpacePanning = false;
     // 限制俯仰角，避免相机钻到地面以下
     this.controls.maxPolarAngle = Math.PI * 0.495;
     // 用户一旦开始拖拽，立即交还控制权（打断正在进行的飞跃动画）
     this.controls.addEventListener('start', this.handleControlsStart);
+    this.applyMouseMapping();
+
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('blur', this.handleWindowBlur);
 
     this.setupLights();
 
@@ -179,6 +265,19 @@ export class YardSceneManager implements IYardSceneController {
   loadBays(bays: BayDto[]): void {
     this.structure.loadBays(bays);
     this.picker.clearPileHover();
+
+    // 真实堆场范围可能远超 GIS 演示范围：同步地面并让相机/雾/阴影随跨度自适应
+    this.baysBounds = computeBaysBounds(bays);
+    if (this.baysBounds) {
+      this.gisLayer.syncBounds(this.baysBounds);
+    }
+    this.applySceneAdaptation();
+
+    // 首次载入非空跨间时自动飞向基于真实联合包围盒的视角，避免初始镜头停在旧中心
+    if (!this.hasAutoFitted && this.baysBounds) {
+      this.hasAutoFitted = true;
+      this.startFly(this.resolvePreset('yard_interior'));
+    }
   }
 
   /** 载入钢板渲染列表 */
@@ -217,6 +316,47 @@ export class YardSceneManager implements IYardSceneController {
     this.startFly(this.resolvePreset(preset));
   }
 
+  /** 切换镜头交互模式：orbit = 左键旋转/右键平移；pan = 左键平移/右键旋转 */
+  setNavigationMode(mode: NavigationMode): void {
+    this.navigationMode = mode;
+    this.applyMouseMapping();
+  }
+
+  /** 一键适配全景：平滑飞向完整框住当前真实堆场的最佳视角 */
+  fitAll(): void {
+    this.startFly(this.resolvePreset('overview'));
+  }
+
+  /** 平滑飞向指定跨区（BAY）：按跨间长宽与龙门吊轨高自适应斜视距离 */
+  focusBayById(bayId: string): void {
+    const bay = this.structure.getBays().find((item) => item.bayId === bayId);
+    if (!bay) return;
+
+    const bounds: PlanarBounds = {
+      minX: bay.originX,
+      maxX: bay.originX + bay.lengthX,
+      minZ: bay.originZ,
+      maxZ: bay.originZ + bay.widthZ,
+    };
+    const centerX = (bounds.minX + bounds.maxX) / 2;
+    const centerZ = (bounds.minZ + bounds.maxZ) / 2;
+    const railHeight = Number.isFinite(bay.craneRailHeightY) ? bay.craneRailHeightY : 0;
+
+    // 斜视方向取西南偏高：既保留跨间纵深，又能让垛位与龙门吊同时入画
+    const direction = new THREE.Vector3(-0.35, 0.55, 0.75).normalize();
+    // 观察距离取 完整框住跨间平面所需距离 与 轨高 2.4 倍 的较大者，
+    // 原理同 computeFitDistance：把跨间当作包围球，相机距离不足就会看到跨外的空白或钻进龙门吊结构里
+    const distance = Math.max(45, this.computeFitDistance(bounds), railHeight * 2.4);
+    this.startFly({
+      position: new THREE.Vector3(
+        centerX + direction.x * distance,
+        direction.y * distance,
+        centerZ + direction.z * distance,
+      ),
+      target: new THREE.Vector3(centerX, railHeight * 0.25, centerZ),
+    });
+  }
+
   /** 切换钢板厚度视觉比例（1x 真实 / 3x 增强观察） */
   setThicknessScale(scale: 1 | 3): void {
     this.plateLayer.setThicknessScale(scale);
@@ -251,6 +391,10 @@ export class YardSceneManager implements IYardSceneController {
     cancelAnimationFrame(this.rafId);
     this.resizeObserver.disconnect();
     this.controls.removeEventListener('start', this.handleControlsStart);
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('blur', this.handleWindowBlur);
+    this.pressedKeys.clear();
 
     this.picker.dispose();
     this.measureTool.dispose();
@@ -301,6 +445,7 @@ export class YardSceneManager implements IYardSceneController {
 
     // 平行主光：模拟斜阳从东南高空打向堆场，开启 2048 柔和阴影贴图塑造厂房与钢板垛落地厚重感
     const mainLight = new THREE.DirectionalLight(0xfff7ed, 2.2);
+    this.mainLight = mainLight;
     mainLight.position.set(230, 195, 165);
     mainLight.target.position.set(120, 0, 42);
     mainLight.castShadow = true;
@@ -328,6 +473,154 @@ export class YardSceneManager implements IYardSceneController {
     this.flyTo = null;
   };
 
+  /** 按当前模式重映射鼠标按键 */
+  private applyMouseMapping(): void {
+    if (this.navigationMode === 'pan') {
+      this.controls.mouseButtons = {
+        LEFT: THREE.MOUSE.PAN,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.ROTATE,
+      };
+      return;
+    }
+    this.controls.mouseButtons = {
+      LEFT: THREE.MOUSE.ROTATE,
+      MIDDLE: THREE.MOUSE.DOLLY,
+      RIGHT: THREE.MOUSE.PAN,
+    };
+  }
+
+  private readonly handleKeyDown = (event: KeyboardEvent): void => {
+    if (this.disposed || isEditableElement(event.target)) return;
+    if (event.code === 'ShiftLeft' || event.code === 'ShiftRight') {
+      this.shiftDown = true;
+      return;
+    }
+    if (!(event.code in MOVE_KEYS)) return;
+    this.pressedKeys.add(event.code);
+    // 键盘接管视角：取消进行中的飞跃
+    this.flyFrom = null;
+    this.flyTo = null;
+    // 方向键默认会滚动页面，这里拦掉
+    if (event.code.startsWith('Arrow')) event.preventDefault();
+  };
+
+  private readonly handleKeyUp = (event: KeyboardEvent): void => {
+    if (event.code === 'ShiftLeft' || event.code === 'ShiftRight') {
+      this.shiftDown = false;
+      return;
+    }
+    this.pressedKeys.delete(event.code);
+  };
+
+  private readonly handleWindowBlur = (): void => {
+    this.pressedKeys.clear();
+    this.shiftDown = false;
+  };
+
+  /**
+   * 键盘自由漫游：沿相机当前水平前/后/左/右方向平移。
+   * 原理：把“相机到目标点”的方向投影到水平面（去掉 Y 分量）得到前进轴，
+   * 再用叉乘 forward x up 得到右手系右方向；相机与 target 同步平移，朝向保持不变。
+   */
+  private applyKeyboardRoam(dtSeconds: number): void {
+    if (this.pressedKeys.size === 0 || dtSeconds <= 0) return;
+
+    let right = 0;
+    let forward = 0;
+    for (const code of this.pressedKeys) {
+      const direction = MOVE_KEYS[code];
+      if (!direction) continue;
+      right += direction[0];
+      forward += direction[1];
+    }
+    if (right === 0 && forward === 0) return;
+
+    const forwardAxis = new THREE.Vector3().subVectors(this.controls.target, this.camera.position);
+    forwardAxis.y = 0;
+    if (forwardAxis.lengthSq() < 1e-6) {
+      this.camera.getWorldDirection(forwardAxis);
+      forwardAxis.y = 0;
+    }
+    if (forwardAxis.lengthSq() < 1e-6) return;
+    forwardAxis.normalize();
+    const rightAxis = new THREE.Vector3(-forwardAxis.z, 0, forwardAxis.x);
+
+    // 速度随观察距离缩放：俯瞰整个堆场时走得快，贴近钢板时走得慢；Shift 加速
+    const distance = this.camera.position.distanceTo(this.controls.target);
+    const speed = Math.max(30, distance * 0.9) * (this.shiftDown ? 3 : 1);
+
+    const move = new THREE.Vector3()
+      .addScaledVector(forwardAxis, forward)
+      .addScaledVector(rightAxis, right);
+    if (move.lengthSq() < 1e-9) return;
+    move.normalize().multiplyScalar(speed * dtSeconds);
+
+    this.camera.position.add(move);
+    this.controls.target.add(move);
+  }
+
+  /**
+   * 让相机、雾、控制器与主平行光随真实堆场跨度自适应。
+   * 原理：远裁剪面、雾、阴影范围都与场景包围盒跨度成正比，
+   * 否则超长堆场会被远裁剪面截断、被雾吞没，或落在阴影贴图范围之外变成“无影”。
+   */
+  private applySceneAdaptation(): void {
+    const bounds = unionBounds(this.gisLayer.getContentBounds(), this.baysBounds);
+    if (!bounds) return;
+
+    const spanX = bounds.maxX - bounds.minX;
+    const spanZ = bounds.maxZ - bounds.minZ;
+    const maxSpan = Math.max(spanX, spanZ, 1);
+    const centerX = (bounds.minX + bounds.maxX) / 2;
+    const centerZ = (bounds.minZ + bounds.maxZ) / 2;
+
+    this.camera.far = Math.max(4000, maxSpan * 8);
+    this.camera.updateProjectionMatrix();
+
+    const fog = this.scene.fog as THREE.Fog | null;
+    if (fog) {
+      fog.near = Math.max(480, maxSpan * 1.5);
+      fog.far = Math.max(1650, maxSpan * 5);
+    }
+
+    const fitDistance = this.computeFitDistance(bounds);
+    this.controls.maxDistance = Math.max(1200, maxSpan * 2.5, fitDistance * 1.15);
+
+    const lightDirection = new THREE.Vector3(230, 195, 165).normalize();
+    const lightDistance = Math.max(400, maxSpan * 1.2);
+    this.mainLight.position.set(
+      centerX + lightDirection.x * lightDistance,
+      lightDirection.y * lightDistance,
+      centerZ + lightDirection.z * lightDistance,
+    );
+    this.mainLight.target.position.set(centerX, 0, centerZ);
+    this.mainLight.target.updateMatrixWorld();
+
+    const shadowCamera = this.mainLight.shadow.camera;
+    const half = Math.max(165, maxSpan * 0.75);
+    shadowCamera.left = -half;
+    shadowCamera.right = half;
+    shadowCamera.top = half;
+    shadowCamera.bottom = -half;
+    shadowCamera.near = Math.max(30, lightDistance * 0.05);
+    shadowCamera.far = lightDistance + maxSpan * 1.5;
+    shadowCamera.updateProjectionMatrix();
+  }
+
+  /**
+   * 完整框住包围盒所需的相机距离。
+   * 原理：把包围盒当作半径 r 的包围球，透视相机在距离 d 处可见球半径为 d * sin(fov/2)，
+   * 令其不小于 r 即 d = r / sin(fov/2)；取水平与垂直视场中较窄的一侧，两个方向都装得下。
+   */
+  private computeFitDistance(bounds: PlanarBounds): number {
+    const radius = Math.hypot(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ) / 2;
+    const verticalFov = THREE.MathUtils.degToRad(this.camera.fov);
+    const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * this.camera.aspect);
+    const halfAngle = Math.max(0.05, Math.min(verticalFov, horizontalFov) / 2);
+    return Math.max(60, radius / Math.sin(halfAngle));
+  }
+
   private handleResize(): void {
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
@@ -340,6 +633,10 @@ export class YardSceneManager implements IYardSceneController {
     if (this.disposed) return;
     this.rafId = requestAnimationFrame(this.frame);
 
+    const dtSeconds = this.lastFrameMs > 0 ? Math.min(0.1, (timeMs - this.lastFrameMs) / 1000) : 0;
+    this.lastFrameMs = timeMs;
+
+    this.applyKeyboardRoam(dtSeconds);
     this.updateFly(timeMs);
     this.controls.update();
     this.picker.update(timeMs / 1000);
@@ -392,11 +689,12 @@ export class YardSceneManager implements IYardSceneController {
 
   /** 按已载入的 GIS / BIM 数据推导 5 个视角预设（无数据时回退到默认堆场范围） */
   private resolvePreset(preset: ViewPreset): CameraPose {
-    const yardBounds = this.gisLayer.findZoneByCategory('steel_yard')?.bounds;
-    const contentBounds = this.gisLayer.getContentBounds() ?? yardBounds;
-    const fallback = { minX: 0, maxX: 240, minZ: 0, maxZ: 80 };
-    const overviewBounds = contentBounds ?? fallback;
-    const interiorBounds = yardBounds ?? fallback;
+    const yardBounds = this.gisLayer.findZoneByCategory('steel_yard')?.bounds ?? null;
+    const contentBounds = this.gisLayer.getContentBounds();
+    const fallback: PlanarBounds = { minX: 0, maxX: 240, minZ: 0, maxZ: 80 };
+    // 真实跨间与 GIS 分区取并集：预设视角必须完整框住整个真实堆场
+    const overviewBounds = unionBounds(contentBounds, this.baysBounds) ?? fallback;
+    const interiorBounds = unionBounds(yardBounds, this.baysBounds) ?? fallback;
 
     const bays = this.structure.getBays();
     const cranes = this.structure.getCranes();
@@ -405,24 +703,27 @@ export class YardSceneManager implements IYardSceneController {
       case 'overview': {
         const centerX = (overviewBounds.minX + overviewBounds.maxX) / 2;
         const centerZ = (overviewBounds.minZ + overviewBounds.maxZ) / 2;
-        const size = Math.max(
-          overviewBounds.maxX - overviewBounds.minX,
-          overviewBounds.maxZ - overviewBounds.minZ,
-        );
+        const distance = this.computeFitDistance(overviewBounds);
+        const direction = new THREE.Vector3(-0.45, 0.75, 0.9).normalize();
         return {
-          position: new THREE.Vector3(centerX - size * 0.45, size * 0.75, centerZ + size * 0.9),
+          position: new THREE.Vector3(
+            centerX + direction.x * distance,
+            direction.y * distance,
+            centerZ + direction.z * distance,
+          ),
           target: new THREE.Vector3(centerX, 0, centerZ),
         };
       }
       case 'yard_interior': {
         const centerX = (interiorBounds.minX + interiorBounds.maxX) / 2;
         const centerZ = (interiorBounds.minZ + interiorBounds.maxZ) / 2;
-        const lengthX = interiorBounds.maxX - interiorBounds.minX;
+        const distance = this.computeFitDistance(interiorBounds);
+        const direction = new THREE.Vector3(-0.3, 0.35, 0.5).normalize();
         return {
           position: new THREE.Vector3(
-            centerX - lengthX * 0.3,
-            lengthX * 0.35 + 20,
-            centerZ + lengthX * 0.5,
+            centerX + direction.x * distance,
+            direction.y * distance,
+            centerZ + direction.z * distance,
           ),
           target: new THREE.Vector3(centerX, 2, centerZ),
         };

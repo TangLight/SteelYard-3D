@@ -278,6 +278,73 @@ export class BimYardStructure {
     this.buildPileGridAndSleepers(bayGroup, bay);
     this.buildConveyor(bayGroup, bay, centerZ);
     this.buildCrane(bay, centerZ, railY, spanHalf);
+    this.buildBayLabel(bayGroup, bay, centerX, centerZ, railY);
+  }
+
+  /**
+   * 跨区标识牌：CanvasTexture + Sprite，醒目显示 BAY 名称/编号。
+   * 原理：Sprite 在顶点着色器里会去掉视图矩阵的旋转分量，所以牌子永远正对镜头；
+   * 文字先画到 2D Canvas 再作为纹理贴上去，既能用系统字体，又只占一次 DrawCall。
+   */
+  private buildBayLabel(
+    bayGroup: THREE.Group,
+    bay: BayDto,
+    centerX: number,
+    centerZ: number,
+    railY: number,
+  ): void {
+    if (typeof document === 'undefined') return;
+
+    const rawName = (bay.name || bay.bayId || '').trim();
+    const primary = rawName.replace(/跨$/, '').trim() || rawName;
+    if (!primary) return;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 384;
+    canvas.height = 176;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    // 高通透半透明底牌 + 柔和青色边框，不遮挡后方钢板
+    ctx.fillStyle = 'rgba(8, 22, 42, 0.34)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.save();
+    ctx.shadowColor = 'rgba(56, 189, 248, 0.7)';
+    ctx.shadowBlur = 12;
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.68)';
+    ctx.lineWidth = 6;
+    ctx.strokeRect(6, 6, canvas.width - 12, canvas.height - 12);
+    ctx.restore();
+
+    // 主标题：仅显示真实 BAY 名（如 A、B、WA）；文字过宽时自动缩小字号
+    let fontSize = 112;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(224, 242, 254, 0.94)';
+    do {
+      ctx.font = `bold ${fontSize}px Microsoft YaHei, PingFang SC, sans-serif`;
+      fontSize -= 6;
+    } while (ctx.measureText(primary).width > canvas.width - 48 && fontSize > 36);
+    ctx.fillText(primary, canvas.width / 2, canvas.height / 2);
+
+    const texture = this.track(new THREE.CanvasTexture(canvas));
+    texture.colorSpace = THREE.SRGBColorSpace;
+    const material = this.track(
+      new THREE.SpriteMaterial({
+        map: texture,
+        transparent: true,
+        opacity: 0.78,
+        depthWrite: false,
+      }),
+    );
+    const sprite = new THREE.Sprite(material);
+    sprite.name = `BayLabel-${bay.bayId}`;
+    // 悬在厂房顶部上方：俯瞰与全景视角都能直接看到
+    sprite.position.set(centerX, railY + ROOF_CLEARANCE_M + 8, centerZ);
+    // 牌宽克制且随跨间长度适度缩放，清晰但不遮挡堆场
+    const plateWidth = Math.min(Math.max(bay.lengthX * 0.16, 16), 44);
+    sprite.scale.set(plateWidth, (plateWidth * canvas.height) / canvas.width, 1);
+    bayGroup.add(sprite);
   }
 
   /** 两侧 H 型钢立柱阵列（InstancedMesh，一次 DrawCall） */
