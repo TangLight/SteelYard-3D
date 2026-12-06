@@ -7,6 +7,21 @@ public class PileView
 
     public string BayId { get; set; } = string.Empty;
 
+    /// <summary>Layout.BAY 原始值。</summary>
+    public string Bay { get; set; } = string.Empty;
+
+    /// <summary>Layout.Area 原始值。</summary>
+    public string Area { get; set; } = string.Empty;
+
+    /// <summary>Layout.Location 原始值。</summary>
+    public string Location { get; set; } = string.Empty;
+
+    /// <summary>Layout.Type（堆位类型）。</summary>
+    public string? LayoutType { get; set; }
+
+    /// <summary>ASS_Basic.dbo.Yard.Name（厂区名称）。</summary>
+    public string? YardName { get; set; }
+
     public int Row { get; set; }
 
     public int Col { get; set; }

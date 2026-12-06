@@ -2,19 +2,19 @@
 import { computed } from 'vue';
 import type { DatasetSize } from '../api/yardApi';
 import type {
+  BayDto,
   MeasureResult,
   PlateFilterCriteria,
   PlateRenderItemDto,
   PlateStatus,
   ShipSummaryDto,
+  SyncVersionDto,
   ViewPreset,
 } from '../types/yard';
 import {
   formatDecimal,
   formatInteger,
   formatPlateSpec,
-  GRADE_OPTIONS,
-  SHIP_OPTIONS,
   STATUS_META,
   STATUS_OPTIONS,
   VIEW_PRESETS,
@@ -23,11 +23,14 @@ import {
 const props = defineProps<{
   activePreset: ViewPreset;
   datasetSize: DatasetSize;
+  provider: SyncVersionDto['provider'] | null;
+  bays: BayDto[];
   thicknessScale: 1 | 3;
   measureEnabled: boolean;
   measureResult: MeasureResult | null;
   filters: PlateFilterCriteria;
   shipSummaries: ShipSummaryDto[];
+  gradeOptions: string[];
   totalWeightTons: number;
   statusCounts: Record<PlateStatus, number>;
   highlightCount: number;
@@ -46,8 +49,20 @@ const emit = defineEmits<{
   'plate-focus': [plate: PlateRenderItemDto];
 }>();
 
+const shipRows = computed(() => props.shipSummaries);
+
 function updateFilter(patch: Partial<PlateFilterCriteria>): void {
   emit('filter-change', { ...props.filters, ...patch });
+}
+
+function updateKeyword(event: Event): void {
+  updateFilter({ keyword: (event.target as HTMLInputElement).value });
+}
+
+function presetLabel(preset: ViewPreset): string {
+  if (preset === 'bay_01') return props.bays[0]?.name ?? '第一跨视角';
+  if (preset === 'bay_02') return props.bays[1]?.name ?? props.bays[0]?.name ?? '第二跨视角';
+  return VIEW_PRESETS.find((item) => item.value === preset)?.label ?? preset;
 }
 
 function presetClass(preset: ViewPreset): string {
@@ -114,15 +129,6 @@ function plateClass(plateId: string): string {
   return props.selectedPlateId === plateId ? 'hit-plate-item is-active' : 'hit-plate-item';
 }
 
-const shipRows = computed(() => SHIP_OPTIONS.map((shipNo) => (
-  props.shipSummaries.find((summary) => summary.shipNo === shipNo) ?? {
-    shipNo,
-    shipName: `${shipNo} 演示船`,
-    count: 0,
-    weightTons: 0,
-  }
-)));
-
 function shipProgress(weightTons: number): string {
   if (props.totalWeightTons <= 0) return '0%';
   return `${Math.min((weightTons / props.totalWeightTons) * 100, 100).toFixed(1)}%`;
@@ -150,7 +156,7 @@ function shipProgress(weightTons: number): string {
           @click='emit(`preset`, preset.value)'
         >
           <span>0{{ index + 1 }}</span>
-          <b>{{ preset.label }}</b>
+          <b>{{ presetLabel(preset.value) }}</b>
         </button>
       </div>
     </section>
@@ -158,7 +164,7 @@ function shipProgress(weightTons: number): string {
     <section class='control-section'>
       <h3><span>02</span>压测与渲染工具箱</h3>
       <label class='control-label'>数据集规模</label>
-      <div class='segmented-control'>
+      <div v-if='provider !== `SqlServer`' class='segmented-control'>
         <button
           type='button'
           :class='datasetClass(2000)'
@@ -176,6 +182,7 @@ function shipProgress(weightTons: number): string {
           10,000 张（万板实例化压测）
         </button>
       </div>
+      <div v-else class='real-data-label'>真实在库全量数据</div>
 
       <label class='control-label'>钢板厚度视觉比例</label>
       <div class='segmented-control'>
@@ -201,8 +208,20 @@ function shipProgress(weightTons: number): string {
     <section class='control-section filter-section'>
       <h3><span>03</span>造船钢材多维筛选</h3>
 
+      <label class='control-label' for='plate-keyword'>唯一号 / 钢印号 / 材料号</label>
+      <div class='search-input-row'>
+        <input
+          id='plate-keyword'
+          type='search'
+          :value='filters.keyword ?? ``'
+          placeholder='输入 UNIQ NO / 钢印号 / 材料号'
+          @input='updateKeyword'
+        />
+        <button type='button' @click='updateFilter({ keyword: `` })'>清空</button>
+      </div>
+
       <div class='filter-title-row'>
-        <label class='control-label'>虚构船号</label>
+        <label class='control-label'>船号</label>
         <button type='button' :class='allShipClass()' @click='clearShipFilter'>全部</button>
       </div>
       <div class='ship-list'>
@@ -221,11 +240,11 @@ function shipProgress(weightTons: number): string {
         </button>
       </div>
 
-      <label class='control-label'>船级钢级</label>
+      <label class='control-label'>船级材质</label>
       <div class='chip-grid'>
         <button type='button' :class='allGradeClass()' @click='clearGradeFilter'>全部</button>
         <button
-          v-for='grade in GRADE_OPTIONS'
+          v-for='grade in gradeOptions'
           :key='grade'
           type='button'
           :class='gradeClass(grade)'

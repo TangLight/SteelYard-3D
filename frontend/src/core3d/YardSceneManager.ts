@@ -178,12 +178,15 @@ export class YardSceneManager implements IYardSceneController {
   /** 载入堆场跨间定义并生成 BIM 结构 */
   loadBays(bays: BayDto[]): void {
     this.structure.loadBays(bays);
+    this.picker.clearPileHover();
   }
 
   /** 载入钢板渲染列表 */
   setPlates(plates: PlateRenderItemDto[]): void {
-    this.picker.clearSelection();
+    // 静默同步不能丢失当前选中：先记住业务 plateId，重建实例映射后再恢复高亮框
+    const selectedPlateId = this.picker.selectedPlate?.plateId ?? null;
     this.plateLayer.setPlates(plates);
+    this.picker.reconcileSelection(selectedPlateId);
   }
 
   /** 应用高亮筛选，返回命中张数 */
@@ -224,6 +227,15 @@ export class YardSceneManager implements IYardSceneController {
   setMeasureMode(enabled: boolean): void {
     this.measureTool.setEnabled(enabled);
     this.picker.setMeasureMode(enabled);
+  }
+
+  /** 开/关目标堆位点选模式；与测距互斥，避免同一次左键点击产生两种业务动作 */
+  setPilePickMode(enabled: boolean): void {
+    if (enabled) {
+      this.measureTool.setEnabled(false);
+      this.picker.setMeasureMode(false);
+    }
+    this.picker.setPilePickMode(enabled);
   }
 
   /** 清空测量线与标签 */

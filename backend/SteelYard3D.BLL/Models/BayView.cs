@@ -7,6 +7,9 @@ public class BayView
 
     public string Name { get; set; } = string.Empty;
 
+    /// <summary>ASS_Basic.dbo.Yard.Name（厂区名称）。</summary>
+    public string? YardName { get; set; }
+
     public double OriginX { get; set; }
 
     public double OriginZ { get; set; }

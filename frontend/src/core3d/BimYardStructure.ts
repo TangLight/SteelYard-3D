@@ -50,6 +50,17 @@ export interface CraneRig {
   getLookTarget(target?: THREE.Vector3): THREE.Vector3;
 }
 
+/** 堆位在 XZ 平面上的包围范围：点选堆位时先用它做 O(n) 精确命中，再退化为最近距离判断 */
+interface PileFootprint {
+  pile: PileDto;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  centerX: number;
+  centerZ: number;
+}
+
 export class BimYardStructure {
   /** 本图层所有对象的挂载点 */
   readonly group: THREE.Group = new THREE.Group();
@@ -60,6 +71,12 @@ export class BimYardStructure {
   private readonly cranes: CraneRig[] = [];
 
   private bays: BayDto[] = [];
+
+  /** pileId → 平面包围范围；每次 loadBays 都按当前数据库返回的任意跨间重新建立 */
+  private readonly pileFootprints = new Map<string, PileFootprint>();
+
+  /** 目标堆位绿色发光选框：单位立方体线框，靠 position + scale 贴合任意垛位 */
+  private readonly pileHighlight: THREE.LineSegments;
 
   private readonly disposables: Array<{ dispose(): void }> = [];
 
@@ -84,6 +101,8 @@ export class BimYardStructure {
   private readonly gridLineMaterial: THREE.LineBasicMaterial;
 
   private readonly railLineMaterial: THREE.LineBasicMaterial;
+
+  private readonly pileHighlightMaterial: THREE.LineBasicMaterial;
 
   constructor() {
     this.group.name = 'BimYardStructure';
@@ -117,6 +136,25 @@ export class BimYardStructure {
     );
     this.gridLineMaterial = this.trackShared(new THREE.LineBasicMaterial({ color: 0xfacc15 }));
     this.railLineMaterial = this.trackShared(new THREE.LineBasicMaterial({ color: 0xef4444 }));
+    this.pileHighlightMaterial = this.trackShared(
+      new THREE.LineBasicMaterial({
+        color: 0x4ade80,
+        transparent: true,
+        opacity: 1,
+        depthTest: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    );
+
+    // EdgesGeometry 只保留单位立方体的 12 条棱；临时 BoxGeometry 在生成线框后立即释放
+    const highlightBox = new THREE.BoxGeometry(1, 1, 1);
+    const highlightEdges = this.trackShared(new THREE.EdgesGeometry(highlightBox));
+    highlightBox.dispose();
+    this.pileHighlight = new THREE.LineSegments(highlightEdges, this.pileHighlightMaterial);
+    this.pileHighlight.name = 'PilePickHighlight';
+    this.pileHighlight.visible = false;
+    this.pileHighlight.renderOrder = 20;
+    this.group.add(this.pileHighlight);
   }
 
   /** 根据跨间定义生成整套 BIM 结构 */
@@ -143,6 +181,52 @@ export class BimYardStructure {
     return this.pickTargets;
   }
 
+  /**
+   * 根据射线与场景表面的世界交点 (x, z) 查找堆位。
+   * 图形学原理：先把三维交点投影到 XZ 地面平面，问题就从“射线-网格求交”
+   * 退化为“点-轴对齐矩形包含测试”；未直接命中时，再按点到矩形边界的最短距离取最近堆位。
+   */
+  findPileAt(x: number, z: number, maxDistance = Number.POSITIVE_INFINITY): PileDto | null {
+    let nearest: PileFootprint | null = null;
+    let nearestDistance = Number.POSITIVE_INFINITY;
+
+    for (const footprint of this.pileFootprints.values()) {
+      const deltaX = Math.max(footprint.minX - x, 0, x - footprint.maxX);
+      const deltaZ = Math.max(footprint.minZ - z, 0, z - footprint.maxZ);
+      const distance = Math.hypot(deltaX, deltaZ);
+      if (distance === 0) return footprint.pile;
+      if (distance < nearestDistance) {
+        nearest = footprint;
+        nearestDistance = distance;
+      }
+    }
+
+    return nearest && nearestDistance <= maxDistance ? nearest.pile : null;
+  }
+
+  /** 显示目标堆位绿色发光框；高度随当前层数增长，空垛也保留最小可见高度 */
+  showPileHighlight(pile: PileDto): void {
+    const footprint = this.pileFootprints.get(pile.pileId);
+    if (!footprint) {
+      this.hidePileHighlight();
+      return;
+    }
+
+    const height = Math.max(1.4, pile.currentLayers * 0.18 + 0.6);
+    this.pileHighlight.position.set(footprint.centerX, height / 2 + 0.03, footprint.centerZ);
+    this.pileHighlight.scale.set(
+      footprint.maxX - footprint.minX,
+      height,
+      footprint.maxZ - footprint.minZ,
+    );
+    this.pileHighlight.visible = true;
+  }
+
+  /** 隐藏目标堆位选框 */
+  hidePileHighlight(): void {
+    this.pileHighlight.visible = false;
+  }
+
   /** 释放全部 GPU 资源 */
   dispose(): void {
     this.clear();
@@ -158,6 +242,10 @@ export class BimYardStructure {
     this.pickTargets.length = 0;
     this.cranes.length = 0;
     this.bays = [];
+    this.pileFootprints.clear();
+    this.pileHighlight.visible = false;
+    // group.clear() 会移除所有子节点；共享选框需重新挂回，供下一次 loadBays 继续使用
+    this.group.add(this.pileHighlight);
     for (const item of this.disposables) {
       item.dispose();
     }
@@ -334,6 +422,19 @@ export class BimYardStructure {
     const { cellX, cellZ } = derivePileCellSize(piles);
     const halfX = (cellX / 2) * 0.92;
     const halfZ = (cellZ / 2) * 0.92;
+
+    // 平面索引使用完整格子范围（不是 92% 的黄色标线范围），保证点在格子边缘时也能稳定命中
+    for (const pile of piles) {
+      this.pileFootprints.set(pile.pileId, {
+        pile,
+        minX: pile.centerX - cellX / 2,
+        maxX: pile.centerX + cellX / 2,
+        minZ: pile.centerZ - cellZ / 2,
+        maxZ: pile.centerZ + cellZ / 2,
+        centerX: pile.centerX,
+        centerZ: pile.centerZ,
+      });
+    }
 
     // 1) 黄色垛位网格标线（LineSegments，1 次 DrawCall）
     const gridPoints: THREE.Vector3[] = [];

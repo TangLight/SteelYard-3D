@@ -15,8 +15,9 @@
  */
 
 import * as THREE from 'three';
-import type { PlateRenderItemDto, YardSceneCallbacks } from '../types/yard';
+import type { PileDto, PlateRenderItemDto, YardSceneCallbacks } from '../types/yard';
 import type { BimYardStructure } from './BimYardStructure';
+import { PILLOW_TOP_Y } from './CoordTransform';
 import type { GisShipyardLayer } from './GisShipyardLayer';
 import type { MeasureTool3D } from './MeasureTool3D';
 import type { PlateInstancedLayer } from './PlateInstancedLayer';
@@ -26,6 +27,9 @@ const CLICK_MAX_MOVE_PX = 5;
 
 /** 悬停拾取节流间隔（毫秒）：避免每次 mousemove 都做一次射线求交 */
 const HOVER_THROTTLE_MS = 40;
+
+/** 地面/枕木交点允许吸附到最近堆位的最大距离（米） */
+const PILE_GROUND_PICK_MARGIN_M = 0.75;
 
 /** 拾取器依赖 */
 export interface RaycastPickerDeps {
@@ -67,6 +71,10 @@ export class RaycastPicker {
   private selectedInstanceId = -1;
 
   private measureMode = false;
+
+  private pilePickMode = false;
+
+  private hoveredPileId: string | null = null;
 
   private lastHoverTime = 0;
 
@@ -110,8 +118,20 @@ export class RaycastPicker {
   setMeasureMode(enabled: boolean): void {
     this.measureMode = enabled;
     if (enabled) {
+      this.setPilePickMode(false);
       this.clearHover();
     }
+  }
+
+  /** 切换目标堆位点选模式：开启后悬停显示绿色堆位框，点击只触发 onPilePicked */
+  setPilePickMode(enabled: boolean): void {
+    this.pilePickMode = enabled;
+    if (enabled) {
+      this.measureMode = false;
+      this.clearHover();
+      return;
+    }
+    this.clearPileHover();
   }
 
   /** 按 plateId 选中钢板（focusPlateById / 宿主 LOCATE_PLATE 用） */
@@ -128,6 +148,33 @@ export class RaycastPicker {
     this.selectedInstanceId = -1;
     this.selectBox.visible = false;
     this.deps.callbacks.onPlateSelected?.(null);
+  }
+
+  /**
+   * 钢板列表整体刷新后，按业务 plateId 重新映射选中实例。
+   * 命中时只移动高亮框、不重复触发回调；钢板已出库时回调 null 让界面收起详情。
+   */
+  reconcileSelection(plateId: string | null): void {
+    this.clearHover();
+    this.clearPileHover();
+
+    if (!plateId) {
+      this.selectedInstanceId = -1;
+      this.selectBox.visible = false;
+      return;
+    }
+
+    const instanceId = this.deps.plateLayer.getInstanceIdByPlateId(plateId);
+    if (instanceId >= 0) {
+      this.selectedInstanceId = instanceId;
+      this.updateBox(this.selectBox, instanceId);
+      return;
+    }
+
+    const hadSelection = this.selectedInstanceId >= 0;
+    this.selectedInstanceId = -1;
+    this.selectBox.visible = false;
+    if (hadSelection) this.deps.callbacks.onPlateSelected?.(null);
   }
 
   /** 厚度比例切换后，重新贴合高亮框（钢板高度变了） */
@@ -152,6 +199,7 @@ export class RaycastPicker {
     dom.removeEventListener('pointerleave', this.handlePointerLeave);
 
     this.deps.scene.remove(this.group);
+    this.deps.structure.hidePileHighlight();
     this.boxEdgesGeometry.dispose();
     this.hoverMaterial.dispose();
     this.selectMaterial.dispose();
@@ -182,10 +230,25 @@ export class RaycastPicker {
 
   private readonly handlePointerLeave = (): void => {
     this.clearHover();
+    this.clearPileHover();
   };
 
   private handleHover(event: PointerEvent): void {
     this.updateRay(event);
+
+    if (this.pilePickMode) {
+      const pile = this.pickPile();
+      if (!pile) {
+        this.clearPileHover();
+        return;
+      }
+      if (this.hoveredPileId !== pile.pileId) {
+        this.hoveredPileId = pile.pileId;
+        this.deps.structure.showPileHighlight(pile);
+      }
+      return;
+    }
+
     const hit = this.pickPlate();
     if (!hit) {
       this.clearHover();
@@ -199,6 +262,12 @@ export class RaycastPicker {
 
   private handleClick(event: PointerEvent): void {
     this.updateRay(event);
+
+    if (this.pilePickMode) {
+      const pile = this.pickPile();
+      if (pile) this.deps.callbacks.onPilePicked?.(pile);
+      return;
+    }
 
     if (this.measureMode) {
       const point = this.pickSurfacePoint();
@@ -236,6 +305,12 @@ export class RaycastPicker {
     this.deps.callbacks.onPlateHovered?.(null);
   }
 
+  /** 堆位结构重建后清空悬停缓存，避免同一 pileId 因缓存命中而不显示选框 */
+  clearPileHover(): void {
+    this.hoveredPileId = null;
+    this.deps.structure.hidePileHighlight();
+  }
+
   /** 屏幕坐标 → NDC → 更新射线 */
   private updateRay(event: PointerEvent): void {
     const rect = this.deps.domElement.getBoundingClientRect();
@@ -256,6 +331,38 @@ export class RaycastPicker {
     const instanceId = hits[0].instanceId;
     if (instanceId === undefined) return null;
     return { instanceId };
+  }
+
+  /**
+   * 拾取目标堆位：钢板实例优先使用真实表面交点；地面格子/枕木使用近地面交点；
+   * 高处厂房或龙门吊挡住视线时不穿透拾取，避免把结构物误判为堆位。
+   */
+  private pickPile(): PileDto | null {
+    const targets: THREE.Object3D[] = [
+      this.deps.plateLayer.instancedMesh,
+      ...this.deps.structure.getPickTargets(),
+    ];
+    const hits = this.raycaster.intersectObjects(targets, false);
+    const hit = hits[0];
+
+    if (hit) {
+      const isPlate = hit.object === this.deps.plateLayer.instancedMesh;
+      if (!isPlate && hit.point.y > PILLOW_TOP_Y + 0.05) return null;
+      return this.deps.structure.findPileAt(
+        hit.point.x,
+        hit.point.z,
+        isPlate ? Number.POSITIVE_INFINITY : PILE_GROUND_PICK_MARGIN_M,
+      );
+    }
+
+    const groundPoint = new THREE.Vector3();
+    const intersected = this.raycaster.ray.intersectPlane(this.groundPlane, groundPoint);
+    if (!intersected) return null;
+    return this.deps.structure.findPileAt(
+      groundPoint.x,
+      groundPoint.z,
+      PILE_GROUND_PICK_MARGIN_M,
+    );
   }
 
   /** 拾取任意表面上的点（钢板 / BIM 结构 / GIS 体块 / 地面兜底） */

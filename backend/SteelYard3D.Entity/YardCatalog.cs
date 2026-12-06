@@ -9,6 +9,12 @@ public static class YardCatalog
     /// <summary>垛位最大叠放层数。</summary>
     public const int MaxLayersPerPile = 60;
 
+    /// <summary>演示厂区名称（对应 ASS_Basic.dbo.Yard.Name）。</summary>
+    public const string DemoYardName = "一号智能钢板堆场";
+
+    /// <summary>演示堆位类型（对应 Layout.Type）。</summary>
+    public const string DemoShelfType = "库存区";
+
     public const int ColumnsPerBay = 16;
 
     public const int RowsPerBay = 6;
@@ -33,6 +39,7 @@ public static class YardCatalog
             BayId = "BAY-01",
             BayLetter = "A",
             Name = "A跨（中厚船板区）",
+            YardName = DemoYardName,
             OriginX = 10,
             OriginZ = 6,
             LengthX = 220,
@@ -46,6 +53,7 @@ public static class YardCatalog
             BayId = "BAY-02",
             BayLetter = "B",
             Name = "B跨（薄板与预处理缓冲跨）",
+            YardName = DemoYardName,
             OriginX = 10,
             OriginZ = 44,
             LengthX = 220,
@@ -132,11 +140,16 @@ public static class YardCatalog
                     {
                         PileId = $"{bay.BayLetter}-{row:D2}-{col:D2}",
                         BayId = bay.BayId,
+                        Bay = bay.BayLetter,
+                        Area = row.ToString("D2"),
+                        Location = col.ToString("D2"),
                         Row = row,
                         Col = col,
                         CenterX = Math.Round(centerX, 3),
                         CenterZ = Math.Round(centerZ, 3),
                         MaxLayers = MaxLayersPerPile,
+                        LayoutType = DemoShelfType,
+                        YardName = DemoYardName,
                     });
                 }
             }

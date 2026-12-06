@@ -1,6 +1,6 @@
 <script setup lang='ts'>
 import { computed } from 'vue';
-import type { EnginePerfStats, YardKpiDto } from '../types/yard';
+import type { EnginePerfStats, SyncVersionDto, YardKpiDto } from '../types/yard';
 import type { ConnectionMode } from './hudConfig';
 import { formatDecimal, formatInteger } from './hudConfig';
 
@@ -10,15 +10,43 @@ const props = defineProps<{
   connectionMode: ConnectionMode;
   connectionError: string;
   datasetSize: number;
+  syncVersion: SyncVersionDto | null;
+  autoSyncEnabled: boolean;
+  syncInFlight: boolean;
 }>();
 
-const connectionLabel = computed(() => {
-  if (props.connectionMode === 'online') return 'C# WebAPI 实时联机';
-  if (props.connectionMode === 'offline') return '离线演示数据模式';
-  return '正在连接 C# WebAPI';
+const emit = defineEmits<{
+  'toggle-auto-sync': [];
+  'sync-now': [];
+}>();
+
+const sourceLabel = computed(() => {
+  if (props.connectionMode === 'offline') return '前端离线演示模式';
+  if (props.syncVersion?.provider === 'SqlServer') {
+    return `SQL Server 实时库联动中 · ${props.syncVersion.databaseSummary}`;
+  }
+  if (props.syncVersion?.provider === 'DemoSqlite') return 'SQLite 本地双向库';
+  return '正在连接数据源';
 });
 
-const connectionClass = computed(() => `connection-badge is-${props.connectionMode}`);
+const sourceClass = computed(() => {
+  if (props.connectionMode === 'offline') return 'connection-badge is-offline';
+  if (props.syncVersion?.provider === 'SqlServer') return 'connection-badge is-sqlserver';
+  if (props.syncVersion?.provider === 'DemoSqlite') return 'connection-badge is-sqlite';
+  return 'connection-badge is-connecting';
+});
+
+const canWrite = computed(() => (
+  props.connectionMode === 'offline' || props.syncVersion?.allowWriteBack === true
+));
+
+const writeLabel = computed(() => (canWrite.value ? '可写' : '只读保护'));
+
+const writeClass = computed(() => (
+  canWrite.value ? 'write-badge is-writable' : 'write-badge is-readonly'
+));
+
+const autoSyncSeconds = computed(() => Math.max(1, props.syncVersion?.autoSyncIntervalSeconds ?? 3));
 
 const occupancyPercent = computed(() => {
   if (!props.kpi) return null;
@@ -35,9 +63,26 @@ const occupancyPercent = computed(() => {
         DIGITAL TWIN · GIS + BIM
       </div>
       <h1>智造船厂 · 钢材堆场 GIS+BIM 数字孪生系统 <span>(SteelYard-3D)</span></h1>
-      <div :class='connectionClass' :title='connectionError || connectionLabel'>
-        <i></i>
-        {{ connectionLabel }}
+      <div class='source-status-row'>
+        <div :class='sourceClass' :title='connectionError || sourceLabel'>
+          <i></i>
+          {{ sourceLabel }}
+        </div>
+        <span :class='writeClass'>{{ writeLabel }}</span>
+      </div>
+      <div class='sync-actions'>
+        <button
+          type='button'
+          :class='autoSyncEnabled ? `sync-toggle is-active` : `sync-toggle`'
+          :aria-pressed='autoSyncEnabled'
+          @click='emit(`toggle-auto-sync`)'
+        >
+          <span class='sync-switch'><i></i></span>
+          实时自动同步（{{ autoSyncSeconds }}s）
+        </button>
+        <button type='button' class='sync-now-button' :disabled='syncInFlight' @click='emit(`sync-now`)'>
+          {{ syncInFlight ? '同步中...' : '立即同步' }}
+        </button>
       </div>
     </section>
 
@@ -48,7 +93,9 @@ const occupancyPercent = computed(() => {
           <strong>{{ formatInteger(kpi?.totalPlates) }}</strong>
           <em>张</em>
         </div>
-        <span class='kpi-foot'>DATASET {{ formatInteger(datasetSize) }}</span>
+        <span class='kpi-foot'>
+          {{ syncVersion?.provider === 'SqlServer' ? '真实在库全量数据' : `DATASET ${formatInteger(datasetSize)}` }}
+        </span>
       </article>
 
       <article class='kpi-card'>

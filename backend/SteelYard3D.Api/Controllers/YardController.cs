@@ -6,7 +6,7 @@ using SteelYard3D.Entity;
 
 namespace SteelYard3D.Api.Controllers;
 
-/// <summary>堆场控制器：GIS 分区、跨间/垛位与 KPI 汇总。</summary>
+/// <summary>堆场控制器：GIS 分区、跨间 / 垛位、KPI 汇总与数据库同步版本。</summary>
 [ApiController]
 [Route("api/yard")]
 public class YardController : ControllerBase
@@ -57,7 +57,7 @@ public class YardController : ControllerBase
         return new GisFeatureCollection { Features = features };
     }
 
-    /// <summary>GET /api/yard/bays：返回两个跨间及其 192 个垛位。</summary>
+    /// <summary>GET /api/yard/bays：返回全部跨间及其垛位（含原表位置字段与当前叠放层数）。</summary>
     [HttpGet("bays")]
     public ApiResult<IReadOnlyList<BayDto>> GetBays([FromQuery] DatasetSizeRequest request)
     {
@@ -73,10 +73,28 @@ public class YardController : ControllerBase
         return ApiResult<YardKpiDto>.Ok(ToKpiDto(kpi));
     }
 
+    /// <summary>GET /api/yard/sync-version：轻量轮询数据源能力与数据库版本令牌。</summary>
+    [HttpGet("sync-version")]
+    public ApiResult<SyncVersionDto> GetSyncVersion()
+    {
+        var info = _yardSer.GetSyncVersion();
+        return ApiResult<SyncVersionDto>.Ok(new SyncVersionDto
+        {
+            Provider = info.Provider,
+            AllowWriteBack = info.AllowWriteBack,
+            AutoSyncIntervalSeconds = info.AutoSyncIntervalSeconds,
+            DatabaseSummary = info.DatabaseSummary,
+            VersionToken = info.VersionToken,
+            PlateCount = info.PlateCount,
+            ServerTime = info.ServerTime,
+        });
+    }
+
     private static BayDto ToBayDto(SteelYard3D.BLL.Models.BayView bay) => new()
     {
         BayId = bay.BayId,
         Name = bay.Name,
+        YardName = bay.YardName,
         OriginX = bay.OriginX,
         OriginZ = bay.OriginZ,
         LengthX = bay.LengthX,
@@ -88,6 +106,11 @@ public class YardController : ControllerBase
         {
             PileId = pile.PileId,
             BayId = pile.BayId,
+            Bay = pile.Bay,
+            Area = pile.Area,
+            Location = pile.Location,
+            LayoutType = pile.LayoutType,
+            YardName = pile.YardName,
             Row = pile.Row,
             Col = pile.Col,
             CenterX = pile.CenterX,

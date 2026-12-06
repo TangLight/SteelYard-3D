@@ -20,6 +20,7 @@ import {
   midpoint3D,
   mmToM,
 } from '../src/core3d/CoordTransform';
+import { isFilterEmpty, matchesPlateFilter } from '../src/core3d/PlateInstancedLayer';
 import type { PlateRenderItemDto, PlateStatus } from '../src/types/yard';
 
 function makePlate(
@@ -27,13 +28,21 @@ function makePlate(
 ): PlateRenderItemDto {
   return {
     plateNo: `P-${overrides.plateId}`,
+    uniqNo: overrides.plateId,
+    patNo: `MAT-${overrides.plateId}`,
+    batchNo: `STEEL-${overrides.plateId}`,
     shipNo: 'H8001',
     blockNo: 'B101',
     grade: 'CCS-AH36',
     status: 'InStock' as PlateStatus,
+    rawStatus: '在库',
     pileId: 'A-01-01',
+    bay: 'A',
+    area: '01',
+    location: '01',
     lengthMm: 12000,
     widthMm: 2800,
+    weightKg: 5275,
     weightTons: 5.275,
     posX: 22,
     posY: 0.16,
@@ -41,6 +50,46 @@ function makePlate(
     ...overrides,
   };
 }
+
+describe('PlateInstancedLayer 动态筛选', () => {
+  const plate = makePlate({
+    plateId: 'PL-202606-0001',
+    uniqNo: 'UNI-202606-0001',
+    patNo: 'MAT-AH36-12000',
+    batchNo: 'ST-H8001-77',
+    shipNo: 'H9001',
+    grade: 'CCS-EH36',
+    status: 'Pretreated',
+    layerIndex: 1,
+    thicknessMm: 20,
+  });
+
+  it('空筛选与纯空格关键词均视为不限', () => {
+    expect(isFilterEmpty({})).toBe(true);
+    expect(isFilterEmpty({ keyword: '   ' })).toBe(true);
+    expect(isFilterEmpty({ keyword: 'UNI' })).toBe(false);
+    expect(matchesPlateFilter(plate, {})).toBe(true);
+    expect(matchesPlateFilter(plate, { keyword: '   ' })).toBe(true);
+  });
+
+  it('船号、钢级与状态按当前钢板真实值精确匹配', () => {
+    expect(matchesPlateFilter(plate, { shipNo: 'H9001', grade: 'CCS-EH36', status: 'Pretreated' })).toBe(true);
+    expect(matchesPlateFilter(plate, { shipNo: 'H8001' })).toBe(false);
+    expect(matchesPlateFilter(plate, { grade: 'CCS-AH36' })).toBe(false);
+    expect(matchesPlateFilter(plate, { status: 'InStock' })).toBe(false);
+  });
+
+  it('keyword 分别模糊匹配 uniqNo、batchNo、patNo', () => {
+    expect(matchesPlateFilter(plate, { keyword: '202606-0001' })).toBe(true);
+    expect(matchesPlateFilter(plate, { keyword: 'h8001-77' })).toBe(true);
+    expect(matchesPlateFilter(plate, { keyword: 'ah36-12000' })).toBe(true);
+  });
+
+  it('keyword 忽略首尾空格与大小写，未命中时返回 false', () => {
+    expect(matchesPlateFilter(plate, { keyword: '  uni-202606  ' })).toBe(true);
+    expect(matchesPlateFilter(plate, { keyword: 'NOT-FOUND' })).toBe(false);
+  });
+});
 
 /** 简易假宿主：记录 postMessage 载荷，并可手动派发 message 事件 */
 class FakeWebViewHost implements WebViewHostLike {

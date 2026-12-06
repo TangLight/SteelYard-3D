@@ -9,10 +9,11 @@
 *.sln.docstates
 *.nupkg
 
-# SQLite runtime database files (auto-seeded on startup)
+# SQLite runtime database files & local private DB credentials
 *.db
 *.db-shm
 *.db-wal
+**/appsettings.Local.json
 
 # Node / Frontend (Vite + Vue + Three.js)
 node_modules/

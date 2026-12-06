@@ -5,22 +5,30 @@ import {
   fetchGisZones,
   fetchPlateDetail,
   fetchPlates,
+  fetchSyncVersion,
   fetchYardKpi,
   getOfflineYardDataset,
+  movePlate,
   type DatasetSize,
   type OfflineYardDataset,
 } from './api/yardApi';
 import { HostBridge } from './bridge/HostBridge';
+import { matchesPlateFilter } from './core3d/PlateInstancedLayer';
 import { YardSceneManager } from './core3d/YardSceneManager';
 import type {
+  BayDto,
   EnginePerfStats,
+  GisFeatureCollection,
   IYardSceneController,
   MeasureResult,
+  MovePlateRequestDto,
+  PileDto,
   PlateDetailDto,
   PlateFilterCriteria,
   PlateRenderItemDto,
   PlateStatus,
   ShipSummaryDto,
+  SyncVersionDto,
   ViewPreset,
   YardKpiDto,
   YardSceneCallbacks,
@@ -29,7 +37,24 @@ import LeftControlPanel from './ui/LeftControlPanel.vue';
 import PlateTooltip from './ui/PlateTooltip.vue';
 import RightPlateDrawer from './ui/RightPlateDrawer.vue';
 import TopKpiHeader from './ui/TopKpiHeader.vue';
-import { SHIP_OPTIONS, type ConnectionMode } from './ui/hudConfig';
+import { GRADE_OPTIONS, SHIP_OPTIONS, type ConnectionMode } from './ui/hudConfig';
+
+interface DatasetLoadOptions {
+  includeGis?: boolean;
+  includeSyncVersion?: boolean;
+  providedSyncVersion?: SyncVersionDto | null;
+  preserveSelection?: boolean;
+  showLoading?: boolean;
+  allowOfflineFallback?: boolean;
+  focusPlateId?: string;
+}
+
+interface DatasetRequestResult {
+  dataset: OfflineYardDataset;
+  syncVersion: SyncVersionDto | null;
+  offline: boolean;
+  error: string;
+}
 
 const EMPTY_STATUS_COUNTS: Record<PlateStatus, number> = {
   PendingInspect: 0,
@@ -42,8 +67,10 @@ const EMPTY_STATUS_COUNTS: Record<PlateStatus, number> = {
 const sceneContainer = ref<HTMLElement | null>(null);
 const datasetSize = ref<DatasetSize>(2000);
 const kpi = ref<YardKpiDto | null>(null);
+const bays = ref<BayDto[]>([]);
+const gisZones = ref<GisFeatureCollection | null>(null);
 const plates = ref<PlateRenderItemDto[]>([]);
-const filters = reactive<PlateFilterCriteria>({ shipNo: '', grade: '', status: '' });
+const filters = reactive<PlateFilterCriteria>({ shipNo: '', grade: '', status: '', keyword: '' });
 const highlightCount = ref(0);
 const activePreset = ref<ViewPreset>('overview');
 const thicknessScale = ref<1 | 3>(1);
@@ -58,8 +85,20 @@ const loadingDataset = ref(false);
 const connectionMode = ref<ConnectionMode>('connecting');
 const connectionError = ref('');
 const sceneError = ref('');
+const syncVersion = ref<SyncVersionDto | null>(null);
+const autoSyncEnabled = ref(true);
+const syncInFlight = ref(false);
+const pilePickMode = ref(false);
+const moveLoading = ref(false);
+const moveError = ref('');
+const moveTarget = reactive({ pileId: '', bay: '', area: '', location: '' });
 const tooltipPlate = ref<PlateRenderItemDto | null>(null);
 const tooltipPosition = reactive({ x: 0, y: 0, visible: false });
+const toast = reactive<{ visible: boolean; message: string; kind: 'info' | 'success' | 'error' }>({
+  visible: false,
+  message: '',
+  kind: 'info',
+});
 const perf = reactive<EnginePerfStats>({
   fps: 0,
   drawCalls: 0,
@@ -72,23 +111,53 @@ let scene: IYardSceneController | null = null;
 let hostBridge: HostBridge | null = null;
 let datasetRequestId = 0;
 let detailRequestId = 0;
+let autoSyncTimer: number | null = null;
+let toastTimer: number | null = null;
+let lastVersionToken: string | null = null;
 
-const matchedPlates = computed(() => plates.value.filter((plate) => (
-  (!filters.shipNo || plate.shipNo === filters.shipNo)
-  && (!filters.grade || plate.grade === filters.grade)
-  && (!filters.status || plate.status === filters.status)
-)));
-
+const matchedPlates = computed(() => plates.value.filter((plate) => matchesPlateFilter(plate, filters)));
 const highlightedPlates = computed(() => matchedPlates.value.slice(0, 20));
 const statusCounts = computed<Record<PlateStatus, number>>(() => kpi.value?.byStatus ?? EMPTY_STATUS_COUNTS);
-const shipSummaries = computed<ShipSummaryDto[]>(() => SHIP_OPTIONS.map((shipNo) => (
-  kpi.value?.byShip.find((summary) => summary.shipNo === shipNo) ?? {
+const autoSyncSeconds = computed(() => Math.max(1, syncVersion.value?.autoSyncIntervalSeconds ?? 3));
+const canWriteBack = computed(() => (
+  connectionMode.value === 'offline' ? true : syncVersion.value?.allowWriteBack ?? false
+));
+
+/** 船号汇总完全来自当前库存钢板；只有离线且尚无数据时才回退演示选项 */
+const shipSummaries = computed<ShipSummaryDto[]>(() => {
+  const summaries = new Map<string, ShipSummaryDto>();
+  for (const plate of plates.value) {
+    const current = summaries.get(plate.shipNo);
+    if (current) {
+      current.count += 1;
+      current.weightTons += plate.weightTons;
+    } else {
+      summaries.set(plate.shipNo, {
+        shipNo: plate.shipNo,
+        shipName: plate.shipNo,
+        count: 1,
+        weightTons: plate.weightTons,
+      });
+    }
+  }
+  const rows = [...summaries.values()]
+    .map((summary) => ({ ...summary, weightTons: Math.round(summary.weightTons * 1000) / 1000 }))
+    .sort((left, right) => left.shipNo.localeCompare(right.shipNo));
+  if (rows.length > 0 || connectionMode.value !== 'offline') return rows;
+  return SHIP_OPTIONS.map((shipNo) => ({
     shipNo,
     shipName: `${shipNo} 演示船`,
     count: 0,
     weightTons: 0,
-  }
-)));
+  }));
+});
+
+/** 钢级列表完全来自当前库存钢板；只有离线且尚无数据时才回退演示选项 */
+const gradeOptions = computed<string[]>(() => {
+  const grades = [...new Set(plates.value.map((plate) => plate.grade))].sort();
+  if (grades.length > 0 || connectionMode.value !== 'offline') return grades;
+  return [...GRADE_OPTIONS];
+});
 
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -99,6 +168,7 @@ function toFilterCriteria(): PlateFilterCriteria {
   if (filters.shipNo) criteria.shipNo = filters.shipNo;
   if (filters.grade) criteria.grade = filters.grade;
   if (filters.status) criteria.status = filters.status;
+  if (filters.keyword?.trim()) criteria.keyword = filters.keyword.trim();
   return criteria;
 }
 
@@ -119,6 +189,47 @@ function setFilter(nextFilter: PlateFilterCriteria): void {
   filters.shipNo = nextFilter.shipNo ?? '';
   filters.grade = nextFilter.grade ?? '';
   filters.status = nextFilter.status ?? '';
+  filters.keyword = nextFilter.keyword ?? '';
+}
+
+function normalizeFilters(): void {
+  const shipNumbers = new Set(plates.value.map((plate) => plate.shipNo));
+  const grades = new Set(plates.value.map((plate) => plate.grade));
+  if (filters.shipNo && !shipNumbers.has(filters.shipNo)) filters.shipNo = '';
+  if (filters.grade && !grades.has(filters.grade)) filters.grade = '';
+}
+
+function showToast(message: string, kind: 'info' | 'success' | 'error' = 'info'): void {
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toast.message = message;
+  toast.kind = kind;
+  toast.visible = true;
+  toastTimer = window.setTimeout(() => {
+    toast.visible = false;
+    toastTimer = null;
+  }, 3600);
+}
+
+function resetMoveTarget(): void {
+  moveTarget.pileId = '';
+  moveTarget.bay = '';
+  moveTarget.area = '';
+  moveTarget.location = '';
+  moveError.value = '';
+}
+
+function setPilePickMode(enabled: boolean): void {
+  pilePickMode.value = enabled;
+  if (enabled && measureEnabled.value) {
+    measureEnabled.value = false;
+    scene?.setMeasureMode(false);
+  }
+  try {
+    scene?.setPilePickMode?.(enabled);
+  } catch (error) {
+    pilePickMode.value = false;
+    sceneError.value = `堆位点选模式切换失败：${toErrorMessage(error)}`;
+  }
 }
 
 function closeDrawer(): void {
@@ -128,14 +239,16 @@ function closeDrawer(): void {
   plateDetail.value = null;
   detailLoading.value = false;
   detailError.value = '';
+  resetMoveTarget();
+  setPilePickMode(false);
   hostBridge?.sendPlateSelected(null);
 }
 
-function applySceneData(dataset: OfflineYardDataset): void {
+function applySceneData(dataset: OfflineYardDataset, includeGis: boolean): void {
   if (!scene) return;
 
   try {
-    scene.loadGisZones(dataset.gisZones);
+    if (includeGis) scene.loadGisZones(dataset.gisZones);
     scene.loadBays(dataset.bays);
     scene.setPlates(dataset.plates);
     applyHighlightFilter();
@@ -144,50 +257,119 @@ function applySceneData(dataset: OfflineYardDataset): void {
   }
 }
 
-function useDataset(dataset: OfflineYardDataset): void {
+function useDataset(dataset: OfflineYardDataset, options: DatasetLoadOptions): void {
+  const selectedPlateId = selectedPlate.value?.plateId ?? null;
+  const updatedSelectedPlate = selectedPlateId
+    ? dataset.plates.find((plate) => plate.plateId === selectedPlateId) ?? null
+    : null;
+
   kpi.value = dataset.kpi;
+  bays.value = dataset.bays;
+  gisZones.value = dataset.gisZones;
   plates.value = dataset.plates;
   perf.totalPlates = dataset.plates.length;
   tooltipPosition.visible = false;
   tooltipPlate.value = null;
-  closeDrawer();
-  applySceneData(dataset);
+  normalizeFilters();
+
+  if (options.preserveSelection && updatedSelectedPlate) {
+    selectedPlate.value = updatedSelectedPlate;
+    plateDetail.value = null;
+    detailError.value = '';
+    hostBridge?.sendPlateSelected(updatedSelectedPlate);
+  } else if (!options.preserveSelection) {
+    closeDrawer();
+  }
+
+  applySceneData(dataset, options.includeGis ?? true);
+
+  if (options.preserveSelection && updatedSelectedPlate) {
+    if (options.focusPlateId) {
+      try {
+        scene?.focusPlateById(options.focusPlateId);
+      } catch (error) {
+        sceneError.value = `钢板定位失败：${toErrorMessage(error)}`;
+      }
+    }
+    void loadPlateDetail(updatedSelectedPlate);
+  } else if (options.preserveSelection && selectedPlateId && !scene) {
+    closeDrawer();
+  }
+
+  if (options.focusPlateId && !options.preserveSelection) {
+    try {
+      scene?.focusPlateById(options.focusPlateId);
+    } catch (error) {
+      sceneError.value = `钢板定位失败：${toErrorMessage(error)}`;
+    }
+  }
 }
 
-async function loadDataset(size: DatasetSize): Promise<void> {
+async function requestDataset(
+  size: DatasetSize,
+  options: DatasetLoadOptions,
+): Promise<DatasetRequestResult> {
+  const [gisResponse, baysResponse, platesResponse, kpiResponse, syncResponse] = await Promise.all([
+    options.includeGis ? fetchGisZones() : Promise.resolve(null),
+    fetchBays(size),
+    fetchPlates(size),
+    fetchYardKpi(size),
+    options.includeSyncVersion ? fetchSyncVersion() : Promise.resolve(null),
+  ]);
+  const responses = [gisResponse, baysResponse, platesResponse, kpiResponse, syncResponse]
+    .filter((response) => response !== null);
+  const failedResponse = responses.find((response) => response.source === 'offline');
+
+  if (failedResponse) {
+    if (options.allowOfflineFallback === false) {
+      throw new Error(failedResponse.error ?? '堆场数据接口不可用');
+    }
+    return {
+      dataset: getOfflineYardDataset(size),
+      syncVersion: syncResponse?.data ?? options.providedSyncVersion ?? syncVersion.value,
+      offline: true,
+      error: failedResponse.error ?? '',
+    };
+  }
+
+  return {
+    dataset: {
+      gisZones: gisResponse?.data ?? gisZones.value ?? getOfflineYardDataset(size).gisZones,
+      bays: baysResponse.data,
+      plates: platesResponse.data,
+      kpi: kpiResponse.data,
+    },
+    syncVersion: syncResponse?.data ?? options.providedSyncVersion ?? syncVersion.value,
+    offline: false,
+    error: '',
+  };
+}
+
+async function loadDataset(size: DatasetSize, options: DatasetLoadOptions = {}): Promise<void> {
   const requestId = ++datasetRequestId;
-  loadingDataset.value = true;
-  connectionMode.value = 'connecting';
-  connectionError.value = '';
+  const showLoading = options.showLoading ?? true;
+  if (showLoading) {
+    loadingDataset.value = true;
+    connectionMode.value = 'connecting';
+    connectionError.value = '';
+  }
 
   try {
-    const responses = await Promise.all([
-      fetchGisZones(),
-      fetchBays(size),
-      fetchPlates(size),
-      fetchYardKpi(size),
-    ]);
+    const result = await requestDataset(size, options);
     if (requestId !== datasetRequestId) return;
 
-    const failedResponse = responses.find((response) => response.source === 'offline');
-    const dataset: OfflineYardDataset = failedResponse
-      ? getOfflineYardDataset(size)
-      : {
-          gisZones: responses[0].data,
-          bays: responses[1].data,
-          plates: responses[2].data,
-          kpi: responses[3].data,
-        };
-
-    connectionMode.value = failedResponse ? 'offline' : 'online';
-    connectionError.value = failedResponse?.error ?? '';
-    useDataset(dataset);
+    connectionMode.value = result.offline ? 'offline' : 'online';
+    connectionError.value = result.error;
+    syncVersion.value = result.syncVersion;
+    useDataset(result.dataset, options);
+    if (result.syncVersion) lastVersionToken = result.syncVersion.versionToken;
   } catch (error) {
     if (requestId !== datasetRequestId) return;
+    if (options.allowOfflineFallback === false) throw error;
 
     connectionMode.value = 'offline';
     connectionError.value = toErrorMessage(error);
-    useDataset(getOfflineYardDataset(size));
+    useDataset(getOfflineYardDataset(size), options);
   } finally {
     if (requestId === datasetRequestId) loadingDataset.value = false;
   }
@@ -203,10 +385,6 @@ async function loadPlateDetail(plate: PlateRenderItemDto): Promise<void> {
     if (requestId !== detailRequestId) return;
 
     plateDetail.value = response.data;
-    if (response.source === 'offline') {
-      connectionMode.value = 'offline';
-      connectionError.value = response.error ?? '钢板详情接口不可用';
-    }
   } catch (error) {
     if (requestId !== detailRequestId) return;
     plateDetail.value = null;
@@ -220,6 +398,8 @@ function selectPlate(plate: PlateRenderItemDto, focus: boolean): void {
   const changed = selectedPlate.value?.plateId !== plate.plateId;
   selectedPlate.value = plate;
   drawerOpen.value = true;
+
+  if (changed) resetMoveTarget();
 
   if (focus) {
     try {
@@ -258,11 +438,13 @@ function setThicknessScale(scale: 1 | 3): void {
 }
 
 function toggleMeasure(): void {
-  measureEnabled.value = !measureEnabled.value;
+  const nextEnabled = !measureEnabled.value;
+  if (nextEnabled) setPilePickMode(false);
+  measureEnabled.value = nextEnabled;
   try {
-    scene?.setMeasureMode(measureEnabled.value);
+    scene?.setMeasureMode(nextEnabled);
   } catch (error) {
-    measureEnabled.value = !measureEnabled.value;
+    measureEnabled.value = !nextEnabled;
     sceneError.value = `测距模式切换失败：${toErrorMessage(error)}`;
   }
 }
@@ -301,6 +483,15 @@ function handleZoneClicked(_zoneId: string, category: string): void {
   if (category === 'steel_yard') setPreset('yard_interior');
 }
 
+function handlePilePicked(pile: PileDto): void {
+  moveTarget.pileId = pile.pileId;
+  moveTarget.bay = pile.bay;
+  moveTarget.area = pile.area;
+  moveTarget.location = pile.location;
+  moveError.value = '';
+  setPilePickMode(false);
+}
+
 function handlePerfUpdate(stats: EnginePerfStats): void {
   Object.assign(perf, stats);
 }
@@ -309,15 +500,130 @@ function handleMeasureUpdate(result: MeasureResult | null): void {
   measureResult.value = result;
 }
 
+function updateMoveTarget(patch: Partial<typeof moveTarget>): void {
+  Object.assign(moveTarget, patch);
+  moveError.value = '';
+}
+
+async function handleMovePlate(payload: MovePlateRequestDto): Promise<void> {
+  const plate = selectedPlate.value;
+  if (!plate || moveLoading.value) return;
+
+  moveLoading.value = true;
+  moveError.value = '';
+  try {
+    const response = await movePlate(plate.uniqNo, payload);
+    setPilePickMode(false);
+    try {
+      await loadDataset(datasetSize.value, {
+        includeGis: false,
+        includeSyncVersion: true,
+        preserveSelection: true,
+        showLoading: false,
+        allowOfflineFallback: response.source === 'offline',
+        focusPlateId: plate.uniqNo,
+      });
+    } catch (refreshError) {
+      throw new Error(`移垛已成功，但场景刷新失败：${toErrorMessage(refreshError)}`);
+    }
+    showToast(response.data.message || '移垛成功，已写回数据库', 'success');
+  } catch (error) {
+    moveError.value = toErrorMessage(error);
+    showToast(moveError.value, 'error');
+  } finally {
+    moveLoading.value = false;
+  }
+}
+
+function stopAutoSync(): void {
+  if (autoSyncTimer === null) return;
+  window.clearInterval(autoSyncTimer);
+  autoSyncTimer = null;
+}
+
+function restartAutoSync(): void {
+  stopAutoSync();
+  if (!autoSyncEnabled.value) return;
+  autoSyncTimer = window.setInterval(() => {
+    void pollSyncVersion();
+  }, autoSyncSeconds.value * 1000);
+}
+
+/** 自动轮询只请求轻量版本接口；令牌变化才静默刷新 Bays + Plates + KPI */
+async function pollSyncVersion(): Promise<void> {
+  if (syncInFlight.value || loadingDataset.value || moveLoading.value) return;
+  syncInFlight.value = true;
+
+  try {
+    const response = await fetchSyncVersion();
+    if (response.source === 'offline') {
+      connectionMode.value = 'offline';
+      connectionError.value = response.error ?? '';
+      syncVersion.value = response.data;
+      lastVersionToken = response.data.versionToken;
+      return;
+    }
+
+    const previousToken = lastVersionToken;
+    const wasOffline = connectionMode.value === 'offline';
+    syncVersion.value = response.data;
+    connectionMode.value = 'online';
+    connectionError.value = '';
+    const versionChanged = previousToken !== null && previousToken !== response.data.versionToken;
+    if (versionChanged || wasOffline) {
+      await loadDataset(datasetSize.value, {
+        includeGis: false,
+        includeSyncVersion: false,
+        providedSyncVersion: response.data,
+        preserveSelection: true,
+        showLoading: false,
+      });
+    }
+    if (versionChanged) {
+      showToast('检测到数据库变更，已自动同步最新库位', 'success');
+    }
+    lastVersionToken = response.data.versionToken;
+  } catch (error) {
+    connectionError.value = toErrorMessage(error);
+  } finally {
+    syncInFlight.value = false;
+  }
+}
+
+/** 立即同步：先取版本令牌，再刷新 Bays + Plates + KPI（不重置相机与当前选中） */
+async function syncNow(): Promise<void> {
+  if (syncInFlight.value || loadingDataset.value || moveLoading.value) return;
+  syncInFlight.value = true;
+
+  try {
+    const response = await fetchSyncVersion();
+    syncVersion.value = response.data;
+    await loadDataset(datasetSize.value, {
+      includeGis: false,
+      includeSyncVersion: false,
+      providedSyncVersion: response.data,
+      preserveSelection: true,
+      showLoading: false,
+    });
+    lastVersionToken = response.data.versionToken;
+  } catch (error) {
+    sceneError.value = `立即同步失败：${toErrorMessage(error)}`;
+  } finally {
+    syncInFlight.value = false;
+  }
+}
+
 const sceneCallbacks: YardSceneCallbacks = {
   onPlateSelected: handlePlateSelected,
   onPlateHovered: handlePlateHovered,
   onZoneClicked: handleZoneClicked,
+  onPilePicked: handlePilePicked,
   onPerfUpdate: handlePerfUpdate,
   onMeasureUpdate: handleMeasureUpdate,
 };
 
 watch(filters, applyHighlightFilter, { deep: true });
+watch([autoSyncEnabled, autoSyncSeconds], restartAutoSync);
 
 onMounted(() => {
   hostBridge = new HostBridge({
@@ -339,12 +645,14 @@ onMounted(() => {
       sceneError.value = `三维引擎初始化失败：${toErrorMessage(error)}`;
     }
   }
-  void loadDataset(datasetSize.value);
+  void loadDataset(datasetSize.value).finally(restartAutoSync);
 });
 
 onBeforeUnmount(() => {
   datasetRequestId += 1;
   detailRequestId += 1;
+  stopAutoSync();
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
   hostBridge?.dispose();
   hostBridge = null;
   scene?.dispose();
@@ -363,16 +671,24 @@ onBeforeUnmount(() => {
         :connection-mode='connectionMode'
         :connection-error='connectionError'
         :dataset-size='datasetSize'
+        :sync-version='syncVersion'
+        :auto-sync-enabled='autoSyncEnabled'
+        :sync-in-flight='syncInFlight'
+        @toggle-auto-sync='autoSyncEnabled = !autoSyncEnabled'
+        @sync-now='syncNow'
       />
 
       <LeftControlPanel
         :active-preset='activePreset'
         :dataset-size='datasetSize'
+        :provider='syncVersion?.provider ?? null'
+        :bays='bays'
         :thickness-scale='thicknessScale'
         :measure-enabled='measureEnabled'
         :measure-result='measureResult'
         :filters='filters'
         :ship-summaries='shipSummaries'
+        :grade-options='gradeOptions'
         :total-weight-tons='kpi?.totalWeightTons ?? 0'
         :status-counts='statusCounts'
         :highlight-count='highlightCount'
@@ -394,7 +710,16 @@ onBeforeUnmount(() => {
         :detail='plateDetail'
         :loading='detailLoading'
         :error='detailError'
+        :bays='bays'
+        :target='moveTarget'
+        :pile-pick-mode='pilePickMode'
+        :move-loading='moveLoading'
+        :move-error='moveError'
+        :can-write-back='canWriteBack'
         @close='closeDrawer'
+        @target-change='updateMoveTarget'
+        @pile-pick-toggle='setPilePickMode(!pilePickMode)'
+        @move-plate='handleMovePlate'
       />
 
       <PlateTooltip
@@ -405,9 +730,13 @@ onBeforeUnmount(() => {
       />
     </div>
 
+    <div v-if='toast.visible' :class='`hud-toast is-${toast.kind}`' role='status'>
+      <i></i>
+      {{ toast.message }}
+    </div>
     <div v-if='loadingDataset' class='hud-status-pill'>
       <i></i>
-      正在同步 {{ datasetSize.toLocaleString(`zh-CN`) }} 张钢板场景数据...
+      正在同步钢材堆场场景数据...
     </div>
     <div v-if='sceneError' class='hud-scene-error'>{{ sceneError }}</div>
   </div>

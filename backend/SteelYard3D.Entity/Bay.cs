@@ -1,7 +1,7 @@
 namespace SteelYard3D.Entity;
 
 /// <summary>
-/// 跨间（龙门吊作业工作区）静态定义。
+/// 跨间（龙门吊作业工作区）定义。
 /// 坐标系约定：X = 跨间长度方向（大车方向），Z = 跨度宽度方向（小车方向），单位米。
 /// </summary>
 public class Bay
@@ -26,4 +26,7 @@ public class Bay
     public double CraneRailHeightY { get; set; }
 
     public double CraneRestX { get; set; }
+
+    /// <summary>ASS_Basic.dbo.Yard.Name（厂区名称）。</summary>
+    public string? YardName { get; set; }
 }

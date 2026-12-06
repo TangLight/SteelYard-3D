@@ -44,7 +44,7 @@ export interface PlateVisualTransform {
 /** 判断筛选条件是否为空（空条件 = 全彩显示） */
 export function isFilterEmpty(filter: PlateFilterCriteria | null | undefined): boolean {
   if (!filter) return true;
-  return !filter.shipNo && !filter.grade && !filter.status;
+  return !filter.shipNo && !filter.grade && !filter.status && !filter.keyword?.trim();
 }
 
 /** 判断钢板是否命中筛选条件（空字段视为"不限"） */
@@ -52,6 +52,11 @@ export function matchesPlateFilter(plate: PlateRenderItemDto, filter: PlateFilte
   if (filter.shipNo && plate.shipNo !== filter.shipNo) return false;
   if (filter.grade && plate.grade !== filter.grade) return false;
   if (filter.status && plate.status !== filter.status) return false;
+  const keyword = filter.keyword?.trim().toLowerCase();
+  if (keyword) {
+    const identifiers = [plate.uniqNo, plate.batchNo, plate.patNo];
+    if (!identifiers.some((value) => value?.toLowerCase().includes(keyword))) return false;
+  }
   return true;
 }
 
