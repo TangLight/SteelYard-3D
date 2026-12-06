@@ -222,6 +222,8 @@ export class BimYardStructure {
     }
     mesh.instanceMatrix.needsUpdate = true;
     mesh.computeBoundingSphere();
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
     bayGroup.add(mesh);
     this.pickTargets.push(mesh);
   }
@@ -245,6 +247,8 @@ export class BimYardStructure {
       // 吊车梁：顶面正好在轨道高度 railY
       const beam = new THREE.Mesh(beamGeo, this.darkSteelMaterial);
       beam.position.set(bay.originX + bay.lengthX / 2, railY - 0.6, z);
+      beam.castShadow = true;
+      beam.receiveShadow = true;
       beam.name = `CraneBeam-${bay.bayId}`;
       bayGroup.add(beam);
       this.pickTargets.push(beam);
@@ -374,6 +378,8 @@ export class BimYardStructure {
     }
     sleepers.instanceMatrix.needsUpdate = true;
     sleepers.computeBoundingSphere();
+    sleepers.castShadow = true;
+    sleepers.receiveShadow = true;
     bayGroup.add(sleepers);
     this.pickTargets.push(sleepers);
 
@@ -510,6 +516,7 @@ export class BimYardStructure {
     for (const side of [-1, 1]) {
       const endBeam = new THREE.Mesh(endBeamGeo, this.yellowMaterial);
       endBeam.position.set(0, 0.6, side * spanHalf);
+      endBeam.castShadow = true;
       gantry.add(endBeam);
       this.pickTargets.push(endBeam);
     }
@@ -520,6 +527,8 @@ export class BimYardStructure {
     for (const side of [-1, 1]) {
       const girder = new THREE.Mesh(girderGeo, this.yellowMaterial);
       girder.position.set(side * 2.4, 1.05 + 0.8, 0);
+      girder.castShadow = true;
+      girder.receiveShadow = true;
       gantry.add(girder);
       this.pickTargets.push(girder);
     }
@@ -563,6 +572,8 @@ export class BimYardStructure {
     const beamGeo = this.track(new THREE.BoxGeometry(12, 0.5, 2.8));
     const spreaderBeam = new THREE.Mesh(beamGeo, this.yellowMaterial);
     spreaderBeam.position.set(0, 0, 0);
+    spreaderBeam.castShadow = true;
+    spreaderBeam.receiveShadow = true;
     spreader.add(spreaderBeam);
     this.pickTargets.push(spreaderBeam);
 

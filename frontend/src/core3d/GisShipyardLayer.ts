@@ -215,10 +215,11 @@ export class GisShipyardLayer {
     const groundGeo = this.track(new THREE.PlaneGeometry(widthX, widthZ));
     groundGeo.rotateX(-Math.PI / 2);
     const groundMat = this.track(
-      new THREE.MeshStandardMaterial({ color: 0x0b1220, roughness: 0.95, metalness: 0.05 }),
+      new THREE.MeshStandardMaterial({ color: 0x111c2d, roughness: 0.88, metalness: 0.08 }),
     );
     const ground = new THREE.Mesh(groundGeo, groundMat);
     ground.position.set(centerX, -0.02, centerZ);
+    ground.receiveShadow = true;
     ground.name = 'GisGround';
     this.group.add(ground);
 
@@ -249,7 +250,7 @@ export class GisShipyardLayer {
     waterGeo.rotateX(-Math.PI / 2);
     // 高金属度 + 低粗糙度 = 镜面反光观感（真实水面还会叠法线扰动，M1 先用纯 PBR 参数）
     const waterMat = this.track(
-      new THREE.MeshStandardMaterial({ color: 0x0a2a4a, roughness: 0.12, metalness: 0.85 }),
+      new THREE.MeshStandardMaterial({ color: 0x0c3559, roughness: 0.16, metalness: 0.78 }),
     );
     const water = new THREE.Mesh(waterGeo, waterMat);
     water.position.set(centerX, 0.02, centerZ);
@@ -284,6 +285,7 @@ export class GisShipyardLayer {
       const road = new THREE.Mesh(geo, asphaltMat);
       road.position.set((startX + endX) / 2, 0.03, (startZ + endZ) / 2);
       road.rotation.y = -Math.atan2(endZ - startZ, endX - startX);
+      road.receiveShadow = true;
       road.name = 'GisRoad';
       this.group.add(road);
 
@@ -365,7 +367,7 @@ export class GisShipyardLayer {
       this.group.add(loop);
     }
 
-    // 高亮填充面：极低透明度，但可被射线命中，实现"点击堆场边界内任意处"
+    // 工业硬化混凝土地坪：承接龙门吊、立柱与钢板垛的真实落地阴影，并支持射线点击进入堆场
     const shape = new THREE.Shape();
     const flat = geoRingToPoints3D(ring);
     flat.forEach((point, index) => {
@@ -375,16 +377,16 @@ export class GisShipyardLayer {
     const fillGeo = this.track(new THREE.ShapeGeometry(shape));
     fillGeo.rotateX(-Math.PI / 2);
     const fillMat = this.track(
-      new THREE.MeshBasicMaterial({
-        color,
-        transparent: true,
-        opacity: 0.07,
-        depthWrite: false,
+      new THREE.MeshStandardMaterial({
+        color: 0x1b283d,
+        roughness: 0.82,
+        metalness: 0.08,
         side: THREE.DoubleSide,
       }),
     );
     const fill = new THREE.Mesh(fillGeo, fillMat);
-    fill.position.y = 0.04;
+    fill.position.y = 0.015;
+    fill.receiveShadow = true;
     fill.name = `YardFill-${info.zoneId}`;
     fill.userData.zoneId = info.zoneId;
     this.group.add(fill);

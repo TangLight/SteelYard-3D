@@ -63,6 +63,10 @@ export class PlateInstancedLayer {
 
   private readonly material: THREE.MeshStandardMaterial;
 
+  private readonly plateColorMap: THREE.CanvasTexture | null;
+
+  private readonly plateBumpMap: THREE.CanvasTexture | null;
+
   private mesh: THREE.InstancedMesh;
 
   private capacity: number;
@@ -98,10 +102,17 @@ export class PlateInstancedLayer {
   constructor(capacity = 12000) {
     this.capacity = Math.max(1, Math.floor(capacity));
     this.geometry = new THREE.BoxGeometry(1, 1, 1);
+    const textures = createRolledSteelTextures();
+    this.plateColorMap = textures.colorMap;
+    this.plateBumpMap = textures.bumpMap;
     this.material = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      metalness: 0.55,
-      roughness: 0.42,
+      map: this.plateColorMap,
+      bumpMap: this.plateBumpMap,
+      bumpScale: 0.012,
+      metalness: 0.42,
+      roughness: 0.36,
+      envMapIntensity: 0.9,
     });
     this.mesh = this.allocate(this.capacity);
   }
@@ -213,6 +224,8 @@ export class PlateInstancedLayer {
   dispose(): void {
     this.disposeMesh();
     this.geometry.dispose();
+    this.plateColorMap?.dispose();
+    this.plateBumpMap?.dispose();
     this.material.dispose();
     this.group.clear();
     this.plates = [];
@@ -229,8 +242,8 @@ export class PlateInstancedLayer {
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     // 关闭视锥剔除：包围球随实例矩阵变化，剔除收益远小于误剔除风险
     mesh.frustumCulled = false;
-    mesh.castShadow = false;
-    mesh.receiveShadow = false;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
     this.group.clear();
     this.group.add(mesh);
     return mesh;
@@ -260,16 +273,23 @@ export class PlateInstancedLayer {
     this.mesh.computeBoundingBox();
   }
 
-  /** 批量写入实例颜色：命中可提亮、未命中幽灵态 */
+  /** 批量写入实例颜色：命中可提亮、未命中幽灵态，奇偶层叠加入轧制批次微明暗差以凸显层缝 */
   private writeColors(hitFlags: boolean[], brightenHits: boolean): void {
-    this.plates.forEach((_plate, instanceId) => {
+    const shaded = new THREE.Color();
+    this.plates.forEach((plate, instanceId) => {
       const base = this.baseColors[instanceId];
       const hit = hitFlags[instanceId] === true;
       if (!base) return;
       if (hit) {
-        // 略微提亮：向白色插值 15%，保证命中钢板在暗色堆场里更醒目
-        const color = brightenHits ? base.clone().lerp(this.whiteColor, 0.15) : base;
-        this.mesh.setColorAt(instanceId, color);
+        shaded.copy(base);
+        // 奇偶层赋予 8% 微明度交替，远景下也能一眼数清同垛每一张钢板层次
+        if (plate.layerIndex % 2 === 0) {
+          shaded.multiplyScalar(0.91);
+        }
+        if (brightenHits) {
+          shaded.lerp(this.whiteColor, 0.16);
+        }
+        this.mesh.setColorAt(instanceId, shaded);
       } else {
         this.mesh.setColorAt(instanceId, this.ghostColor);
       }
@@ -278,4 +298,97 @@ export class PlateInstancedLayer {
       this.mesh.instanceColor.needsUpdate = true;
     }
   }
+}
+
+/**
+ * 程序化生成热轧船用钢板表面拉丝纹理与四周切边暗角（零外部图片依赖，保持 1 次 DrawCall）：
+ * BoxGeometry 每个面共享 0..1 UV，边缘深色倒角带会在叠放钢板的上下边缘自然形成清晰层缝！
+ */
+function createRolledSteelTextures(): {
+  colorMap: THREE.CanvasTexture | null;
+  bumpMap: THREE.CanvasTexture | null;
+} {
+  if (typeof document === 'undefined') {
+    return { colorMap: null, bumpMap: null };
+  }
+
+  const size = 256;
+  const colorCanvas = document.createElement('canvas');
+  colorCanvas.width = size;
+  colorCanvas.height = size;
+  const cCtx = colorCanvas.getContext('2d');
+
+  const bumpCanvas = document.createElement('canvas');
+  bumpCanvas.width = size;
+  bumpCanvas.height = size;
+  const bCtx = bumpCanvas.getContext('2d');
+
+  if (!cCtx || !bCtx) {
+    return { colorMap: null, bumpMap: null };
+  }
+
+  // 1. 钢板基底亮银白（保证与 instanceColor 相乘后色相纯正饱满）
+  cCtx.fillStyle = '#f8fafc';
+  cCtx.fillRect(0, 0, size, size);
+  bCtx.fillStyle = '#808080';
+  bCtx.fillRect(0, 0, size, size);
+
+  // 2. 轧制方向微拉丝纹理（确定性伪随机条纹）
+  let seed = 202606;
+  const nextRand = (): number => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < 180; i++) {
+    const y = Math.floor(nextRand() * size);
+    const h = 1 + Math.floor(nextRand() * 2);
+    const light = nextRand() > 0.5;
+    cCtx.fillStyle = light ? 'rgba(255, 255, 255, 0.22)' : 'rgba(148, 163, 184, 0.18)';
+    cCtx.fillRect(0, y, size, h);
+    bCtx.fillStyle = light ? 'rgba(165, 165, 165, 0.35)' : 'rgba(95, 95, 95, 0.35)';
+    bCtx.fillRect(0, y, size, h);
+  }
+
+  // 3. 四周氧化皮切边暗角（让叠放的每张钢板侧面与顶面边缘形成真实立体分界线）
+  const border = 14;
+  const topGrad = cCtx.createLinearGradient(0, 0, 0, border);
+  topGrad.addColorStop(0, 'rgba(15, 23, 42, 0.62)');
+  topGrad.addColorStop(1, 'rgba(15, 23, 42, 0)');
+  cCtx.fillStyle = topGrad;
+  cCtx.fillRect(0, 0, size, border);
+
+  const botGrad = cCtx.createLinearGradient(0, size, 0, size - border);
+  botGrad.addColorStop(0, 'rgba(15, 23, 42, 0.68)');
+  botGrad.addColorStop(1, 'rgba(15, 23, 42, 0)');
+  cCtx.fillStyle = botGrad;
+  cCtx.fillRect(0, size - border, size, border);
+
+  const leftGrad = cCtx.createLinearGradient(0, 0, border, 0);
+  leftGrad.addColorStop(0, 'rgba(15, 23, 42, 0.55)');
+  leftGrad.addColorStop(1, 'rgba(15, 23, 42, 0)');
+  cCtx.fillStyle = leftGrad;
+  cCtx.fillRect(0, 0, border, size);
+
+  const rightGrad = cCtx.createLinearGradient(size, 0, size - border, 0);
+  rightGrad.addColorStop(0, 'rgba(15, 23, 42, 0.55)');
+  rightGrad.addColorStop(1, 'rgba(15, 23, 42, 0)');
+  cCtx.fillStyle = rightGrad;
+  cCtx.fillRect(size - border, 0, border, size);
+
+  cCtx.strokeStyle = 'rgba(15, 23, 42, 0.78)';
+  cCtx.lineWidth = 3;
+  cCtx.strokeRect(1.5, 1.5, size - 3, size - 3);
+
+  bCtx.strokeStyle = '#303030';
+  bCtx.lineWidth = 4;
+  bCtx.strokeRect(2, 2, size - 4, size - 4);
+
+  const colorMap = new THREE.CanvasTexture(colorCanvas);
+  colorMap.colorSpace = THREE.SRGBColorSpace;
+  colorMap.anisotropy = 4;
+
+  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
+  bumpMap.anisotropy = 4;
+
+  return { colorMap, bumpMap };
 }

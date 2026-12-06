@@ -18,6 +18,7 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type {
   BayDto,
   EnginePerfStats,
@@ -80,6 +81,8 @@ export class YardSceneManager implements IYardSceneController {
 
   private disposed = false;
 
+  private envRenderTarget: THREE.WebGLRenderTarget | null = null;
+
   // —— 相机飞跃状态 ——
   private flyFrom: CameraPose | null = null;
 
@@ -97,9 +100,9 @@ export class YardSceneManager implements IYardSceneController {
     this.callbacks = callbacks;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x050b16);
+    this.scene.background = new THREE.Color(0x091324);
     // 远处加一点雾，弱化地面网格的尽头，形成空气透视
-    this.scene.fog = new THREE.Fog(0x050b16, 420, 1500);
+    this.scene.fog = new THREE.Fog(0x091324, 480, 1650);
 
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
@@ -109,11 +112,15 @@ export class YardSceneManager implements IYardSceneController {
     // 像素比上限 2：4K 屏上再翻倍只会让片元着色器压力陡增
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = 1.12;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.domElement.style.display = 'block';
     container.appendChild(this.renderer.domElement);
+
+    this.setupEnvironment();
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
@@ -251,28 +258,56 @@ export class YardSceneManager implements IYardSceneController {
         material.dispose?.();
       }
     });
+    this.scene.environment = null;
+    this.envRenderTarget?.dispose();
+    this.envRenderTarget = null;
     this.scene.clear();
 
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }
 
+  /**
+   * 生成工业级 IBL（基于图像的光照）环境反射贴图：
+   * PBR 金属材质（钢板、龙门吊、江面）必须有 scene.environment 才能反射出真实的金属高光与层次，
+   * 否则背光面会反射纯黑，看起来像暗淡发脏的塑料。
+   */
+  private setupEnvironment(): void {
+    const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
+    pmremGenerator.compileEquirectangularShader();
+    const roomEnv = new RoomEnvironment();
+    this.envRenderTarget = pmremGenerator.fromScene(roomEnv, 0.04);
+    this.scene.environment = this.envRenderTarget.texture;
+    this.scene.environmentIntensity = 0.65;
+    roomEnv.dispose();
+    pmremGenerator.dispose();
+  }
+
   private setupLights(): void {
-    // 环境光：整体基础亮度，避免背光面死黑
-    this.scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+    // 半球天光：模拟天空冷蓝漫反射与工业混凝土地面回光
+    this.scene.add(new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.78));
 
-    // 平行主光：模拟太阳，从东南上方打下来，让钢板垛有明确受光面
-    const mainLight = new THREE.DirectionalLight(0xfff4e6, 1.6);
-    mainLight.position.set(180, 220, 160);
+    // 平行主光：模拟斜阳从东南高空打向堆场，开启 2048 柔和阴影贴图塑造厂房与钢板垛落地厚重感
+    const mainLight = new THREE.DirectionalLight(0xfff7ed, 2.2);
+    mainLight.position.set(230, 195, 165);
+    mainLight.target.position.set(120, 0, 42);
+    mainLight.castShadow = true;
+    mainLight.shadow.mapSize.set(2048, 2048);
+    mainLight.shadow.camera.near = 30;
+    mainLight.shadow.camera.far = 520;
+    mainLight.shadow.camera.left = -165;
+    mainLight.shadow.camera.right = 165;
+    mainLight.shadow.camera.top = 120;
+    mainLight.shadow.camera.bottom = -120;
+    mainLight.shadow.bias = -0.0004;
+    mainLight.shadow.normalBias = 0.025;
     this.scene.add(mainLight);
+    this.scene.add(mainLight.target);
 
-    // 冷色补光：从西北侧补暗部，形成冷暖对比
-    const coolFill = new THREE.DirectionalLight(0x7dd3fc, 0.6);
-    coolFill.position.set(-200, 120, -120);
-    this.scene.add(coolFill);
-
-    // 半球光：天空偏冷、地面偏暖的柔和过渡
-    this.scene.add(new THREE.HemisphereLight(0xbfe3ff, 0x1f2937, 0.6));
+    // 西北侧冷青轮廓补光：勾勒钢板垛暗部棱角与龙门吊立体边缘
+    const coolRim = new THREE.DirectionalLight(0x7dd3fc, 0.85);
+    coolRim.position.set(-160, 115, -130);
+    this.scene.add(coolRim);
   }
 
   private readonly handleControlsStart = (): void => {
