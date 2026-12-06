@@ -1,12 +1,14 @@
 @echo off
 chcp 65001 >nul
+set "DOTNET_ROOT=C:\Users\16098\.dotnet"
+set "PATH=C:\Users\16098\.dotnet;%PATH%"
 title SteelYard-3D 一键启动器
 echo ========================================================
 echo   正在启动 SteelYard-3D 后端 (C# .NET 8 WebAPI :5180)...
 echo ========================================================
-start "SteelYard3D-Backend" cmd /k ""C:\Users\16098\.dotnet\dotnet.exe" run --project "%~dp0backend\SteelYard3D.Api" --no-restore --urls http://localhost:5180"
+start "SteelYard3D-Backend" cmd /k "set DOTNET_ROOT=C:\Users\16098\.dotnet&& "C:\Users\16098\.dotnet\dotnet.exe" run --project "%~dp0backend\SteelYard3D.Api" --no-restore --urls http://localhost:5180"
 
-timeout /t 3 /nobreak >nul
+timeout /t 4 /nobreak >nul
 
 echo ========================================================
 echo   正在启动 SteelYard-3D 前端 (Three.js 数字孪生 :5173)...
