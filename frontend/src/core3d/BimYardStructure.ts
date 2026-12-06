@@ -1,0 +1,665 @@
+/**
+ * BimYardStructure.ts —— 堆场 BIM 厂房钢结构与电磁龙门吊模型（全部程序化生成）
+ *
+ * 【图形学原理：H 型钢立柱为什么用 ExtrudeGeometry】
+ * H 型钢的截面是一个"工"字形二维轮廓，型钢长度方向是等截面的，
+ * 所以只需把截面描成 THREE.Shape，再沿长度方向挤出（Extrude）即可得到一根立柱。
+ * 同一截面几何体配合 InstancedMesh 复用，一跨几十根立柱只占 1 次 DrawCall。
+ *
+ * 【图形学原理：父子矩阵层级（大车 → 小车 → 吊具）】
+ * Three.js 的每个 Object3D 都有 local matrix（相对父节点）与 matrixWorld（世界）。
+ * 渲染时 matrixWorld = 父节点 matrixWorld × 本节点 local matrix。
+ * 把小车挂在龙门吊大车下、吊具挂在小车下，就得到一条"骨骼链"：
+ *   - 移动大车（改 gantry.position.x）→ 小车和吊具自动跟着走；
+ *   - 移动小车（改 trolley.position.z）→ 吊具自动跟着走；
+ *   - 升降吊具（改 spreader.position.y）→ 钢丝绳只需要跟着缩放。
+ * 这正是 M2 运动仿真要用的标准三级层级。
+ *
+ * 【图形学原理：半透明采光顶棚为什么用线框】
+ * 顶棚如果做成不透明面片，会把鸟瞰视角下的堆场全部挡住；
+ * 做成"极低透明度面片 + 桁架线框"既保留了厂房轮廓，又不遮挡钢板。
+ */
+
+import * as THREE from 'three';
+import type { BayDto, PileDto } from '../types/yard';
+
+/** 立柱沿 X 方向的柱距（米） */
+const COLUMN_SPACING_M = 12;
+
+/** 吊车梁顶面（轨道面）以上的厂房净高（米） */
+const ROOF_CLEARANCE_M = 4.2;
+
+/** 吊具静止中心高度（米）：需高于 3x 增强比例下最厚的钢板垛顶，避免与垛位穿模 */
+const SPREADER_REST_Y = 8;
+
+/** 枕木高度（米）：与 CoordTransform.PILLOW_TOP_Y 保持一致 */
+const PILLOW_HEIGHT_M = 0.12;
+
+/** 龙门吊三级骨骼节点（M2 运动仿真直接驱动这三个 Group） */
+export interface CraneRig {
+  bayId: string;
+  /** 一级：大车（沿 X 方向行走） */
+  gantry: THREE.Group;
+  /** 二级：小车（沿 Z 方向行走） */
+  trolley: THREE.Group;
+  /** 三级：吊具（沿 Y 方向升降） */
+  spreader: THREE.Group;
+  /** 司机室世界坐标（crane_cab 预设视角用） */
+  getCabWorldPosition(target?: THREE.Vector3): THREE.Vector3;
+  /** 司机室俯视观察点（吊具正下方地面附近） */
+  getLookTarget(target?: THREE.Vector3): THREE.Vector3;
+}
+
+export class BimYardStructure {
+  /** 本图层所有对象的挂载点 */
+  readonly group: THREE.Group = new THREE.Group();
+
+  /** 可被射线命中的实体表面（测距工具用） */
+  private readonly pickTargets: THREE.Object3D[] = [];
+
+  private readonly cranes: CraneRig[] = [];
+
+  private bays: BayDto[] = [];
+
+  private readonly disposables: Array<{ dispose(): void }> = [];
+
+  /** 构造函数创建的共享材质：跨多次 loadBays 复用，只在 dispose() 时释放 */
+  private readonly sharedDisposables: Array<{ dispose(): void }> = [];
+
+  // —— 共享材质：整个厂房复用同一批材质，减少 GPU 状态切换 ——
+  private readonly steelMaterial: THREE.MeshStandardMaterial;
+
+  private readonly darkSteelMaterial: THREE.MeshStandardMaterial;
+
+  private readonly redSafetyMaterial: THREE.MeshStandardMaterial;
+
+  private readonly yellowMaterial: THREE.MeshStandardMaterial;
+
+  private readonly timberMaterial: THREE.MeshStandardMaterial;
+
+  private readonly roofMaterial: THREE.MeshBasicMaterial;
+
+  private readonly trussLineMaterial: THREE.LineBasicMaterial;
+
+  private readonly gridLineMaterial: THREE.LineBasicMaterial;
+
+  private readonly railLineMaterial: THREE.LineBasicMaterial;
+
+  constructor() {
+    this.group.name = 'BimYardStructure';
+
+    this.steelMaterial = this.trackShared(
+      new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.55, metalness: 0.6 }),
+    );
+    this.darkSteelMaterial = this.trackShared(
+      new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.6, metalness: 0.55 }),
+    );
+    this.redSafetyMaterial = this.trackShared(
+      new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.5, metalness: 0.3 }),
+    );
+    this.yellowMaterial = this.trackShared(
+      new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.45, metalness: 0.35 }),
+    );
+    this.timberMaterial = this.trackShared(
+      new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.9, metalness: 0.05 }),
+    );
+    this.roofMaterial = this.trackShared(
+      new THREE.MeshBasicMaterial({
+        color: 0x7dd3fc,
+        transparent: true,
+        opacity: 0.06,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    this.trussLineMaterial = this.trackShared(
+      new THREE.LineBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.45 }),
+    );
+    this.gridLineMaterial = this.trackShared(new THREE.LineBasicMaterial({ color: 0xfacc15 }));
+    this.railLineMaterial = this.trackShared(new THREE.LineBasicMaterial({ color: 0xef4444 }));
+  }
+
+  /** 根据跨间定义生成整套 BIM 结构 */
+  loadBays(bays: BayDto[]): void {
+    this.clear();
+    this.bays = [...bays];
+    for (const bay of this.bays) {
+      this.buildBay(bay);
+    }
+  }
+
+  /** 当前跨间列表 */
+  getBays(): BayDto[] {
+    return this.bays;
+  }
+
+  /** 龙门吊骨骼列表 */
+  getCranes(): CraneRig[] {
+    return this.cranes;
+  }
+
+  /** 可被射线命中的实体表面 */
+  getPickTargets(): THREE.Object3D[] {
+    return this.pickTargets;
+  }
+
+  /** 释放全部 GPU 资源 */
+  dispose(): void {
+    this.clear();
+    for (const item of this.sharedDisposables) {
+      item.dispose();
+    }
+    this.sharedDisposables.length = 0;
+    this.group.clear();
+  }
+
+  private clear(): void {
+    this.group.clear();
+    this.pickTargets.length = 0;
+    this.cranes.length = 0;
+    this.bays = [];
+    for (const item of this.disposables) {
+      item.dispose();
+    }
+    this.disposables.length = 0;
+  }
+
+  private track<T extends { dispose(): void }>(resource: T): T {
+    this.disposables.push(resource);
+    return resource;
+  }
+
+  private trackShared<T extends { dispose(): void }>(resource: T): T {
+    this.sharedDisposables.push(resource);
+    return resource;
+  }
+
+  private buildBay(bay: BayDto): void {
+    const bayGroup = new THREE.Group();
+    bayGroup.name = `Bay-${bay.bayId}`;
+    this.group.add(bayGroup);
+
+    const centerX = bay.originX + bay.lengthX / 2;
+    const centerZ = bay.originZ + bay.widthZ / 2;
+    const railY = bay.craneRailHeightY;
+    const spanHalf = bay.craneSpanZ / 2;
+
+    this.buildColumns(bayGroup, bay, centerZ, railY, spanHalf);
+    this.buildRunwayBeams(bayGroup, bay, centerZ, railY, spanHalf);
+    this.buildRoofTruss(bayGroup, bay, centerZ, railY, spanHalf);
+    this.buildPileGridAndSleepers(bayGroup, bay);
+    this.buildConveyor(bayGroup, bay, centerZ);
+    this.buildCrane(bay, centerZ, railY, spanHalf);
+  }
+
+  /** 两侧 H 型钢立柱阵列（InstancedMesh，一次 DrawCall） */
+  private buildColumns(
+    bayGroup: THREE.Group,
+    bay: BayDto,
+    centerZ: number,
+    railY: number,
+    spanHalf: number,
+  ): void {
+    const columnHeight = railY + ROOF_CLEARANCE_M;
+    const geometry = this.track(createHColumnGeometry(columnHeight));
+
+    const xPositions: number[] = [];
+    const count = Math.max(2, Math.round(bay.lengthX / COLUMN_SPACING_M) + 1);
+    for (let i = 0; i < count; i++) {
+      xPositions.push(bay.originX + (bay.lengthX * i) / (count - 1));
+    }
+
+    const mesh = new THREE.InstancedMesh(geometry, this.steelMaterial, xPositions.length * 2);
+    mesh.name = `Columns-${bay.bayId}`;
+    const matrix = new THREE.Matrix4();
+    let index = 0;
+    for (const x of xPositions) {
+      for (const side of [-1, 1]) {
+        // 实例矩阵 = 纯平移：把挤出好的 H 型钢立柱放到 (x, 0, centerZ ± 跨距/2)
+        matrix.makeTranslation(x, 0, centerZ + side * spanHalf);
+        mesh.setMatrixAt(index++, matrix);
+      }
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.computeBoundingSphere();
+    bayGroup.add(mesh);
+    this.pickTargets.push(mesh);
+  }
+
+  /** 高空吊车梁 + 轨道 + 红色安全走道 */
+  private buildRunwayBeams(
+    bayGroup: THREE.Group,
+    bay: BayDto,
+    centerZ: number,
+    railY: number,
+    spanHalf: number,
+  ): void {
+    const beamLength = bay.lengthX + 6;
+    const beamGeo = this.track(new THREE.BoxGeometry(beamLength, 1.2, 0.6));
+    const railGeo = this.track(new THREE.BoxGeometry(beamLength, 0.15, 0.15));
+    const walkwayGeo = this.track(new THREE.BoxGeometry(beamLength, 0.06, 0.9));
+
+    for (const side of [-1, 1]) {
+      const z = centerZ + side * spanHalf;
+
+      // 吊车梁：顶面正好在轨道高度 railY
+      const beam = new THREE.Mesh(beamGeo, this.darkSteelMaterial);
+      beam.position.set(bay.originX + bay.lengthX / 2, railY - 0.6, z);
+      beam.name = `CraneBeam-${bay.bayId}`;
+      bayGroup.add(beam);
+      this.pickTargets.push(beam);
+
+      const rail = new THREE.Mesh(railGeo, this.steelMaterial);
+      rail.position.set(bay.originX + bay.lengthX / 2, railY + 0.075, z);
+      bayGroup.add(rail);
+
+      // 红色安全走道：悬挑在吊车梁外侧
+      const walkway = new THREE.Mesh(walkwayGeo, this.redSafetyMaterial);
+      walkway.position.set(bay.originX + bay.lengthX / 2, railY - 0.03, z + side * 0.75);
+      bayGroup.add(walkway);
+
+      // 红色安全栏杆：两道横杆（线框，1 次 DrawCall）
+      const railZ = z + side * 1.2;
+      const xStart = bay.originX - 3;
+      const xEnd = bay.originX + bay.lengthX + 3;
+      const points: THREE.Vector3[] = [
+        new THREE.Vector3(xStart, railY + 1.05, railZ),
+        new THREE.Vector3(xEnd, railY + 1.05, railZ),
+        new THREE.Vector3(xStart, railY + 0.55, railZ),
+        new THREE.Vector3(xEnd, railY + 0.55, railZ),
+      ];
+      const railLineGeo = this.track(new THREE.BufferGeometry().setFromPoints(points));
+      bayGroup.add(new THREE.LineSegments(railLineGeo, this.railLineMaterial));
+    }
+  }
+
+  /** 半透明采光顶棚 + 钢桁架线框 */
+  private buildRoofTruss(
+    bayGroup: THREE.Group,
+    bay: BayDto,
+    centerZ: number,
+    railY: number,
+    spanHalf: number,
+  ): void {
+    const bottomY = railY + ROOF_CLEARANCE_M - 1.4;
+    const topY = railY + ROOF_CLEARANCE_M;
+    const xStart = bay.originX - 3;
+    const xEnd = bay.originX + bay.lengthX + 3;
+    const zStart = centerZ - spanHalf - 1.5;
+    const zEnd = centerZ + spanHalf + 1.5;
+
+    const roofGeo = this.track(new THREE.PlaneGeometry(xEnd - xStart, zEnd - zStart));
+    roofGeo.rotateX(-Math.PI / 2);
+    const roof = new THREE.Mesh(roofGeo, this.roofMaterial);
+    roof.position.set((xStart + xEnd) / 2, topY, centerZ);
+    roof.name = `Roof-${bay.bayId}`;
+    bayGroup.add(roof);
+
+    // 桁架线框：每隔一个柱距一榀横向桁架 + 沿 X 的纵向檩条
+    const segments: THREE.Vector3[] = [];
+    const frameCount = Math.max(2, Math.round((xEnd - xStart) / COLUMN_SPACING_M) + 1);
+    for (let i = 0; i < frameCount; i++) {
+      const x = xStart + ((xEnd - xStart) * i) / (frameCount - 1);
+      // 下弦、上弦
+      segments.push(new THREE.Vector3(x, bottomY, zStart), new THREE.Vector3(x, bottomY, zEnd));
+      segments.push(new THREE.Vector3(x, topY, zStart), new THREE.Vector3(x, topY, zEnd));
+      // 两端竖杆
+      segments.push(new THREE.Vector3(x, bottomY, zStart), new THREE.Vector3(x, topY, zStart));
+      segments.push(new THREE.Vector3(x, bottomY, zEnd), new THREE.Vector3(x, topY, zEnd));
+      // 腹杆（斜撑）：把下弦中点与上弦两端相连，形成三角稳定结构
+      const midZ = (zStart + zEnd) / 2;
+      segments.push(new THREE.Vector3(x, bottomY, midZ), new THREE.Vector3(x, topY, zStart));
+      segments.push(new THREE.Vector3(x, bottomY, midZ), new THREE.Vector3(x, topY, zEnd));
+    }
+    for (const z of [zStart, centerZ, zEnd]) {
+      segments.push(new THREE.Vector3(xStart, topY, z), new THREE.Vector3(xEnd, topY, z));
+      segments.push(new THREE.Vector3(xStart, bottomY, z), new THREE.Vector3(xEnd, bottomY, z));
+    }
+
+    const trussGeo = this.track(new THREE.BufferGeometry().setFromPoints(segments));
+    const truss = new THREE.LineSegments(trussGeo, this.trussLineMaterial);
+    truss.name = `RoofTruss-${bay.bayId}`;
+    bayGroup.add(truss);
+  }
+
+  /** 地面黄色垛位网格标线 + 垛位编号贴图 + 底部枕木 */
+  private buildPileGridAndSleepers(bayGroup: THREE.Group, bay: BayDto): void {
+    const piles = bay.piles ?? [];
+    if (piles.length === 0) return;
+
+    const { cellX, cellZ } = derivePileCellSize(piles);
+    const halfX = (cellX / 2) * 0.92;
+    const halfZ = (cellZ / 2) * 0.92;
+
+    // 1) 黄色垛位网格标线（LineSegments，1 次 DrawCall）
+    const gridPoints: THREE.Vector3[] = [];
+    for (const pile of piles) {
+      const y = 0.03;
+      const x0 = pile.centerX - halfX;
+      const x1 = pile.centerX + halfX;
+      const z0 = pile.centerZ - halfZ;
+      const z1 = pile.centerZ + halfZ;
+      gridPoints.push(
+        new THREE.Vector3(x0, y, z0),
+        new THREE.Vector3(x1, y, z0),
+        new THREE.Vector3(x1, y, z0),
+        new THREE.Vector3(x1, y, z1),
+        new THREE.Vector3(x1, y, z1),
+        new THREE.Vector3(x0, y, z1),
+        new THREE.Vector3(x0, y, z1),
+        new THREE.Vector3(x0, y, z0),
+      );
+    }
+    const gridGeo = this.track(new THREE.BufferGeometry().setFromPoints(gridPoints));
+    const grid = new THREE.LineSegments(gridGeo, this.gridLineMaterial);
+    grid.name = `PileGrid-${bay.bayId}`;
+    bayGroup.add(grid);
+
+    // 2) 枕木：每垛 3 根，沿 Z 方向铺设，顶面高度 = 0.12m
+    const sleeperGeo = this.track(new THREE.BoxGeometry(1, 1, 1));
+    const sleepers = new THREE.InstancedMesh(sleeperGeo, this.timberMaterial, piles.length * 3);
+    sleepers.name = `Sleepers-${bay.bayId}`;
+    const matrix = new THREE.Matrix4();
+    const position = new THREE.Vector3();
+    const scale = new THREE.Vector3();
+    const quaternion = new THREE.Quaternion();
+    let index = 0;
+    for (const pile of piles) {
+      for (const offset of [-0.32, 0, 0.32]) {
+        position.set(pile.centerX + offset * cellX, PILLOW_HEIGHT_M / 2, pile.centerZ);
+        scale.set(0.25, PILLOW_HEIGHT_M, halfZ * 2);
+        matrix.compose(position, quaternion, scale);
+        sleepers.setMatrixAt(index++, matrix);
+      }
+    }
+    sleepers.instanceMatrix.needsUpdate = true;
+    sleepers.computeBoundingSphere();
+    bayGroup.add(sleepers);
+    this.pickTargets.push(sleepers);
+
+    // 3) 垛位编号贴图：一张 Canvas 覆盖整跨地面，按真实米制坐标把编号画到对应垛位
+    this.buildPileLabels(bayGroup, bay, piles, cellX, cellZ);
+  }
+
+  private buildPileLabels(
+    bayGroup: THREE.Group,
+    bay: BayDto,
+    piles: PileDto[],
+    cellX: number,
+    cellZ: number,
+  ): void {
+    if (typeof document === 'undefined') return;
+
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minZ = Number.POSITIVE_INFINITY;
+    let maxZ = Number.NEGATIVE_INFINITY;
+    for (const pile of piles) {
+      minX = Math.min(minX, pile.centerX - cellX / 2);
+      maxX = Math.max(maxX, pile.centerX + cellX / 2);
+      minZ = Math.min(minZ, pile.centerZ - cellZ / 2);
+      maxZ = Math.max(maxZ, pile.centerZ + cellZ / 2);
+    }
+    const widthM = maxX - minX;
+    const depthM = maxZ - minZ;
+    if (widthM <= 0 || depthM <= 0) return;
+
+    const pxPerMeter = Math.min(12, Math.max(4, Math.floor(4096 / widthM)));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(64, Math.round(widthM * pxPerMeter));
+    canvas.height = Math.max(64, Math.round(depthM * pxPerMeter));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = 'rgba(250, 204, 21, 0.85)';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const fontPx = Math.max(10, Math.round(Math.min(cellX, cellZ) * pxPerMeter * 0.28));
+    ctx.font = `bold ${fontPx}px 'Consolas', 'Menlo', monospace`;
+
+    for (const pile of piles) {
+      const px = (pile.centerX - minX) * pxPerMeter;
+      const py = (pile.centerZ - minZ) * pxPerMeter;
+      // 编号画在垛位格子的前缘，避免被钢板盖住
+      ctx.fillText(pile.pileId, px, py + (cellZ * pxPerMeter) / 2 - fontPx * 0.6);
+    }
+
+    const texture = this.track(new THREE.CanvasTexture(canvas));
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.anisotropy = 4;
+
+    const planeGeo = this.track(new THREE.PlaneGeometry(widthM, depthM));
+    planeGeo.rotateX(-Math.PI / 2);
+    const planeMat = this.track(
+      new THREE.MeshBasicMaterial({
+        map: texture,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    );
+    const plane = new THREE.Mesh(planeGeo, planeMat);
+    plane.position.set((minX + maxX) / 2, 0.04, (minZ + maxZ) / 2);
+    plane.name = `PileLabels-${bay.bayId}`;
+    bayGroup.add(plane);
+  }
+
+  /** 东端通往预处理车间的输送辊道 */
+  private buildConveyor(bayGroup: THREE.Group, bay: BayDto, centerZ: number): void {
+    const startX = bay.originX + bay.lengthX + 1.5;
+    const length = 22;
+    const width = 3.2;
+    const rollerTopY = 0.95;
+
+    const frameGeo = this.track(new THREE.BoxGeometry(length, 0.25, 0.18));
+    for (const side of [-1, 1]) {
+      const frame = new THREE.Mesh(frameGeo, this.darkSteelMaterial);
+      frame.position.set(startX + length / 2, rollerTopY - 0.25, centerZ + (side * width) / 2);
+      bayGroup.add(frame);
+      this.pickTargets.push(frame);
+    }
+
+    // 辊子：圆柱默认沿 Y 轴，绕 X 轴旋转 90° 后躺平沿 Z 轴
+    const rollerGeo = this.track(new THREE.CylinderGeometry(0.11, 0.11, width - 0.2, 12));
+    rollerGeo.rotateX(Math.PI / 2);
+    const rollerCount = Math.floor(length / 0.9);
+    const rollers = new THREE.InstancedMesh(rollerGeo, this.steelMaterial, rollerCount);
+    rollers.name = `ConveyorRollers-${bay.bayId}`;
+    const matrix = new THREE.Matrix4();
+    for (let i = 0; i < rollerCount; i++) {
+      matrix.makeTranslation(startX + 0.6 + i * 0.9, rollerTopY - 0.11, centerZ);
+      rollers.setMatrixAt(i, matrix);
+    }
+    rollers.instanceMatrix.needsUpdate = true;
+    rollers.computeBoundingSphere();
+    bayGroup.add(rollers);
+    this.pickTargets.push(rollers);
+
+    // 支腿
+    const legGeo = this.track(new THREE.BoxGeometry(0.2, rollerTopY - 0.3, 0.2));
+    const legCount = Math.floor(length / 5) + 1;
+    const legs = new THREE.InstancedMesh(legGeo, this.darkSteelMaterial, legCount * 2);
+    let index = 0;
+    for (let i = 0; i < legCount; i++) {
+      const x = startX + (length * i) / Math.max(1, legCount - 1);
+      for (const side of [-1, 1]) {
+        matrix.makeTranslation(x, (rollerTopY - 0.3) / 2, centerZ + (side * width) / 2);
+        legs.setMatrixAt(index++, matrix);
+      }
+    }
+    legs.instanceMatrix.needsUpdate = true;
+    legs.computeBoundingSphere();
+    bayGroup.add(legs);
+  }
+
+  /** 双梁电磁龙门吊：大车 Group → 小车 Group → 吊具 Group 三级父子层级 */
+  private buildCrane(bay: BayDto, centerZ: number, railY: number, spanHalf: number): void {
+    const restX = Number.isFinite(bay.craneRestX)
+      ? bay.craneRestX
+      : bay.originX + bay.lengthX * 0.5;
+
+    // —— 一级：大车（沿 X 行走）——
+    const gantry = new THREE.Group();
+    gantry.name = 'CraneGantry';
+    gantry.position.set(restX, railY, centerZ);
+    this.group.add(gantry);
+
+    // 大车端梁：沿 X 方向横跨两根轨道，轮箱压在轨道面上
+    const endBeamGeo = this.track(new THREE.BoxGeometry(7, 0.9, 0.8));
+    for (const side of [-1, 1]) {
+      const endBeam = new THREE.Mesh(endBeamGeo, this.yellowMaterial);
+      endBeam.position.set(0, 0.6, side * spanHalf);
+      gantry.add(endBeam);
+      this.pickTargets.push(endBeam);
+    }
+
+    // 双主梁：沿 Z 方向跨越整个厂房跨度
+    const girderLength = bay.craneSpanZ + 3;
+    const girderGeo = this.track(new THREE.BoxGeometry(1.0, 1.6, girderLength));
+    for (const side of [-1, 1]) {
+      const girder = new THREE.Mesh(girderGeo, this.yellowMaterial);
+      girder.position.set(side * 2.4, 1.05 + 0.8, 0);
+      gantry.add(girder);
+      this.pickTargets.push(girder);
+    }
+
+    // —— 二级：小车（沿 Z 行走，挂在主梁顶面）——
+    const trolley = new THREE.Group();
+    trolley.name = 'CraneTrolley';
+    trolley.position.set(0, 1.05 + 1.6, 0);
+    gantry.add(trolley);
+
+    const trolleyGeo = this.track(new THREE.BoxGeometry(5.6, 0.8, 3.4));
+    const trolleyBody = new THREE.Mesh(trolleyGeo, this.darkSteelMaterial);
+    trolleyBody.position.set(0, 0.4, 0);
+    trolley.add(trolleyBody);
+    this.pickTargets.push(trolleyBody);
+
+    // 卷筒
+    const drumGeo = this.track(new THREE.CylinderGeometry(0.45, 0.45, 3.6, 16));
+    drumGeo.rotateZ(Math.PI / 2);
+    const drum = new THREE.Mesh(drumGeo, this.steelMaterial);
+    drum.position.set(0, 1.05, 0);
+    trolley.add(drum);
+
+    // 司机室：悬挂在小车一侧，crane_cab 视角就取自这里
+    const cabGeo = this.track(new THREE.BoxGeometry(2.2, 2.0, 2.2));
+    const cab = new THREE.Mesh(cabGeo, this.steelMaterial);
+    cab.position.set(0, -1.4, 2.6);
+    cab.name = 'CraneCab';
+    trolley.add(cab);
+    this.pickTargets.push(cab);
+
+    // —— 三级：吊具（沿 Y 升降）——
+    const spreader = new THREE.Group();
+    spreader.name = 'CraneSpreader';
+    // 吊具中心离地 SPREADER_REST_Y：既高于钢板垛顶，又给钢丝绳留出足够长度
+    const trolleyWorldY = railY + 1.05 + 1.6;
+    spreader.position.set(0, SPREADER_REST_Y - trolleyWorldY, 0);
+    trolley.add(spreader);
+
+    // 底部黄色电磁吸盘横梁：沿 X 方向，长度与 12m 钢板匹配
+    const beamGeo = this.track(new THREE.BoxGeometry(12, 0.5, 2.8));
+    const spreaderBeam = new THREE.Mesh(beamGeo, this.yellowMaterial);
+    spreaderBeam.position.set(0, 0, 0);
+    spreader.add(spreaderBeam);
+    this.pickTargets.push(spreaderBeam);
+
+    const magnetGeo = this.track(new THREE.CylinderGeometry(0.55, 0.55, 0.3, 20));
+    for (const x of [-4.5, -1.5, 1.5, 4.5]) {
+      for (const z of [-0.8, 0.8]) {
+        const magnet = new THREE.Mesh(magnetGeo, this.darkSteelMaterial);
+        magnet.position.set(x, -0.4, z);
+        spreader.add(magnet);
+      }
+    }
+
+    // 钢丝绳：从小车垂到吊具。绳子挂在吊具 Group 下并向上延伸，
+    // 这样 M2 只需改吊具 position.y，绳子会自动跟随（长度由缩放决定）。
+    const ropeLength = trolleyWorldY - SPREADER_REST_Y;
+    const ropeGeo = this.track(new THREE.CylinderGeometry(0.04, 0.04, 1, 8));
+    for (const x of [-1.2, 1.2]) {
+      for (const z of [-1.0, 1.0]) {
+        const rope = new THREE.Mesh(ropeGeo, this.darkSteelMaterial);
+        rope.position.set(x, ropeLength / 2, z);
+        rope.scale.set(1, ropeLength, 1);
+        spreader.add(rope);
+      }
+    }
+
+    const rig: CraneRig = {
+      bayId: bay.bayId,
+      gantry,
+      trolley,
+      spreader,
+      getCabWorldPosition: (target = new THREE.Vector3()): THREE.Vector3 => {
+        // 司机室位于小车下方，需先刷新世界矩阵再取世界坐标
+        trolley.updateWorldMatrix(true, true);
+        return target.set(0, -1.4, 2.6).applyMatrix4(trolley.matrixWorld);
+      },
+      getLookTarget: (target = new THREE.Vector3()): THREE.Vector3 => {
+        spreader.updateWorldMatrix(true, true);
+        const spreaderWorld = target.set(0, 0, 0).applyMatrix4(spreader.matrixWorld);
+        // 俯视作业面：取吊具正下方的地面点
+        return spreaderWorld.setY(0);
+      },
+    };
+    this.cranes.push(rig);
+  }
+}
+
+/** 生成 H 型钢立柱几何体：工字截面挤出 + 绕 X 轴旋转成竖直 */
+function createHColumnGeometry(height: number): THREE.BufferGeometry {
+  const flangeWidth = 0.5;
+  const depth = 0.6;
+  const flangeThickness = 0.07;
+  const webThickness = 0.05;
+  const hw = flangeWidth / 2;
+  const hd = depth / 2;
+  const ht = webThickness / 2;
+
+  const shape = new THREE.Shape();
+  shape.moveTo(-hw, -hd);
+  shape.lineTo(hw, -hd);
+  shape.lineTo(hw, -hd + flangeThickness);
+  shape.lineTo(ht, -hd + flangeThickness);
+  shape.lineTo(ht, hd - flangeThickness);
+  shape.lineTo(hw, hd - flangeThickness);
+  shape.lineTo(hw, hd);
+  shape.lineTo(-hw, hd);
+  shape.lineTo(-hw, hd - flangeThickness);
+  shape.lineTo(-ht, hd - flangeThickness);
+  shape.lineTo(-ht, -hd + flangeThickness);
+  shape.lineTo(-hw, -hd + flangeThickness);
+  shape.closePath();
+
+  const geometry = new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false });
+  // 挤出方向 +Z → 旋转后变成 +Y（竖直向上）
+  geometry.rotateX(-Math.PI / 2);
+  return geometry;
+}
+
+/** 由垛位中心坐标反推垛位格子尺寸（最小间距），用于画网格与铺枕木 */
+function derivePileCellSize(piles: PileDto[]): { cellX: number; cellZ: number } {
+  const minDelta = (values: number[], fallback: number): number => {
+    const sorted = [...new Set(values)].sort((a, b) => a - b);
+    let best = Number.POSITIVE_INFINITY;
+    for (let i = 1; i < sorted.length; i++) {
+      const delta = sorted[i] - sorted[i - 1];
+      if (delta > 0.01 && delta < best) best = delta;
+    }
+    return Number.isFinite(best) ? best : fallback;
+  };
+
+  return {
+    cellX: minDelta(
+      piles.map((pile) => pile.centerX),
+      14,
+    ),
+    cellZ: minDelta(
+      piles.map((pile) => pile.centerZ),
+      3.6,
+    ),
+  };
+}

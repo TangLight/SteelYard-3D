@@ -1,0 +1,287 @@
+<script setup lang='ts'>
+import { computed } from 'vue';
+import type { DatasetSize } from '../api/yardApi';
+import type {
+  MeasureResult,
+  PlateFilterCriteria,
+  PlateRenderItemDto,
+  PlateStatus,
+  ShipSummaryDto,
+  ViewPreset,
+} from '../types/yard';
+import {
+  formatDecimal,
+  formatInteger,
+  formatPlateSpec,
+  GRADE_OPTIONS,
+  SHIP_OPTIONS,
+  STATUS_META,
+  STATUS_OPTIONS,
+  VIEW_PRESETS,
+} from './hudConfig';
+
+const props = defineProps<{
+  activePreset: ViewPreset;
+  datasetSize: DatasetSize;
+  thicknessScale: 1 | 3;
+  measureEnabled: boolean;
+  measureResult: MeasureResult | null;
+  filters: PlateFilterCriteria;
+  shipSummaries: ShipSummaryDto[];
+  totalWeightTons: number;
+  statusCounts: Record<PlateStatus, number>;
+  highlightCount: number;
+  highlightedPlates: PlateRenderItemDto[];
+  selectedPlateId: string | null;
+  loading: boolean;
+}>();
+
+const emit = defineEmits<{
+  preset: [preset: ViewPreset];
+  'dataset-size': [size: DatasetSize];
+  'thickness-scale': [scale: 1 | 3];
+  'measure-toggle': [];
+  'measure-clear': [];
+  'filter-change': [filter: PlateFilterCriteria];
+  'plate-focus': [plate: PlateRenderItemDto];
+}>();
+
+function updateFilter(patch: Partial<PlateFilterCriteria>): void {
+  emit('filter-change', { ...props.filters, ...patch });
+}
+
+function presetClass(preset: ViewPreset): string {
+  return props.activePreset === preset ? 'view-preset-button is-active' : 'view-preset-button';
+}
+
+function datasetClass(size: DatasetSize): string {
+  return props.datasetSize === size ? 'is-active' : '';
+}
+
+function thicknessClass(scale: 1 | 3): string {
+  return props.thicknessScale === scale ? 'is-active' : '';
+}
+
+function measureClass(): string {
+  return props.measureEnabled ? 'action-button is-active' : 'action-button';
+}
+
+function shipClass(shipNo: string): string {
+  return props.filters.shipNo === shipNo ? 'is-active' : '';
+}
+
+function gradeClass(grade: string): string {
+  return props.filters.grade === grade ? 'is-active' : '';
+}
+
+function statusClass(status: PlateStatus | ''): string {
+  return (props.filters.status ?? '') === status ? 'is-active' : '';
+}
+
+function allShipClass(): string {
+  return props.filters.shipNo ? '' : 'is-active';
+}
+
+function allGradeClass(): string {
+  return props.filters.grade ? '' : 'is-active';
+}
+
+function allStatusClass(): string {
+  return props.filters.status ? '' : 'is-active';
+}
+
+function clearShipFilter(): void {
+  updateFilter({ shipNo: '' });
+}
+
+function clearGradeFilter(): void {
+  updateFilter({ grade: '' });
+}
+
+function clearStatusFilter(): void {
+  updateFilter({ status: '' });
+}
+
+function shipProgressStyle(weightTons: number): Record<string, string> {
+  return { width: shipProgress(weightTons) };
+}
+
+function statusDotStyle(color: string): Record<string, string> {
+  return { backgroundColor: color };
+}
+
+function plateClass(plateId: string): string {
+  return props.selectedPlateId === plateId ? 'hit-plate-item is-active' : 'hit-plate-item';
+}
+
+const shipRows = computed(() => SHIP_OPTIONS.map((shipNo) => (
+  props.shipSummaries.find((summary) => summary.shipNo === shipNo) ?? {
+    shipNo,
+    shipName: `${shipNo} 演示船`,
+    count: 0,
+    weightTons: 0,
+  }
+)));
+
+function shipProgress(weightTons: number): string {
+  if (props.totalWeightTons <= 0) return '0%';
+  return `${Math.min((weightTons / props.totalWeightTons) * 100, 100).toFixed(1)}%`;
+}
+</script>
+
+<template>
+  <aside class='left-control-panel hud-panel'>
+    <div class='panel-heading'>
+      <div>
+        <span>CONTROL CENTER</span>
+        <h2>业务控制与筛选</h2>
+      </div>
+      <i class='heading-mark'></i>
+    </div>
+
+    <section class='control-section'>
+      <h3><span>01</span>视角快速导览</h3>
+      <div class='view-preset-list'>
+        <button
+          v-for='(preset, index) in VIEW_PRESETS'
+          :key='preset.value'
+          type='button'
+          :class='presetClass(preset.value)'
+          @click='emit(`preset`, preset.value)'
+        >
+          <span>0{{ index + 1 }}</span>
+          <b>{{ preset.label }}</b>
+        </button>
+      </div>
+    </section>
+
+    <section class='control-section'>
+      <h3><span>02</span>压测与渲染工具箱</h3>
+      <label class='control-label'>数据集规模</label>
+      <div class='segmented-control'>
+        <button
+          type='button'
+          :class='datasetClass(2000)'
+          :disabled='loading'
+          @click='emit(`dataset-size`, 2000)'
+        >
+          2,000 张（常规生产）
+        </button>
+        <button
+          type='button'
+          :class='datasetClass(10000)'
+          :disabled='loading'
+          @click='emit(`dataset-size`, 10000)'
+        >
+          10,000 张（万板实例化压测）
+        </button>
+      </div>
+
+      <label class='control-label'>钢板厚度视觉比例</label>
+      <div class='segmented-control'>
+        <button type='button' :class='thicknessClass(1)' @click='emit(`thickness-scale`, 1)'>
+          1x 真实毫米比
+        </button>
+        <button type='button' :class='thicknessClass(3)' @click='emit(`thickness-scale`, 3)'>
+          3x 增强观察比
+        </button>
+      </div>
+
+      <label class='control-label'>三维空间测距</label>
+      <div class='measure-row'>
+        <button type='button' :class='measureClass()' @click='emit(`measure-toggle`)'>开启三维测距</button>
+        <button type='button' class='action-button' @click='emit(`measure-clear`)'>清除标尺</button>
+      </div>
+      <div class='measure-readout'>
+        <span>最新测量距离</span>
+        <strong>{{ measureResult ? formatDecimal(measureResult.distanceMeters, 2) : '--' }} m</strong>
+      </div>
+    </section>
+
+    <section class='control-section filter-section'>
+      <h3><span>03</span>造船钢材多维筛选</h3>
+
+      <div class='filter-title-row'>
+        <label class='control-label'>虚构船号</label>
+        <button type='button' :class='allShipClass()' @click='clearShipFilter'>全部</button>
+      </div>
+      <div class='ship-list'>
+        <button
+          v-for='ship in shipRows'
+          :key='ship.shipNo'
+          type='button'
+          :class='shipClass(ship.shipNo)'
+          @click='updateFilter({ shipNo: ship.shipNo })'
+        >
+          <span class='ship-row-head'>
+            <b>{{ ship.shipNo }}</b>
+            <em>{{ formatDecimal(ship.weightTons, 1) }} t · {{ formatInteger(ship.count) }} 张</em>
+          </span>
+          <span class='ship-progress'><i :style='shipProgressStyle(ship.weightTons)'></i></span>
+        </button>
+      </div>
+
+      <label class='control-label'>船级钢级</label>
+      <div class='chip-grid'>
+        <button type='button' :class='allGradeClass()' @click='clearGradeFilter'>全部</button>
+        <button
+          v-for='grade in GRADE_OPTIONS'
+          :key='grade'
+          type='button'
+          :class='gradeClass(grade)'
+          @click='updateFilter({ grade })'
+        >
+          {{ grade }}
+        </button>
+      </div>
+
+      <label class='control-label'>业务状态图例</label>
+      <div class='status-legend'>
+        <button type='button' :class='allStatusClass()' @click='clearStatusFilter'>
+          <i class='status-dot status-dot-all'></i>
+          <span>全部</span>
+          <em>{{ formatInteger(Object.values(statusCounts).reduce((sum, count) => sum + count, 0)) }}</em>
+        </button>
+        <button
+          v-for='[status, meta] in STATUS_OPTIONS'
+          :key='status'
+          type='button'
+          :class='statusClass(status)'
+          @click='updateFilter({ status })'
+        >
+          <i class='status-dot' :style='statusDotStyle(meta.color)'></i>
+          <span>{{ meta.label }}</span>
+          <em>{{ formatInteger(statusCounts[status]) }}</em>
+        </button>
+      </div>
+    </section>
+
+    <section class='control-section hit-section'>
+      <h3><span>04</span>命中钢板快捷定位</h3>
+      <div class='hit-summary'>
+        <span>当前高亮命中</span>
+        <strong>{{ formatInteger(highlightCount) }} 张</strong>
+      </div>
+      <div v-if='highlightedPlates.length' class='hit-list'>
+        <button
+          v-for='plate in highlightedPlates'
+          :key='plate.plateId'
+          type='button'
+          :class='plateClass(plate.plateId)'
+          @click='emit(`plate-focus`, plate)'
+        >
+          <i class='status-dot' :style='statusDotStyle(STATUS_META[plate.status].color)'></i>
+          <span class='hit-plate-main'>
+            <b>{{ plate.plateNo }}</b>
+            <em>{{ plate.shipNo }} · {{ plate.grade }}</em>
+          </span>
+          <span class='hit-plate-spec'>
+            <b>{{ formatPlateSpec(plate) }}</b>
+            <em>{{ plate.pileId }} · 第 {{ plate.layerIndex }} 层</em>
+          </span>
+        </button>
+      </div>
+      <div v-else class='hit-empty'>当前筛选条件下没有命中钢板</div>
+    </section>
+  </aside>
+</template>
